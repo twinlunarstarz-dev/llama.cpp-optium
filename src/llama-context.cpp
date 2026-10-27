@@ -1560,11 +1560,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const int64_t pu_t0 = ggml_time_us();
+    int64_t pu_t1 = pu_t0, pu_t2 = pu_t0, pu_t3 = pu_t0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    pu_t1 = ggml_time_us();
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1611,6 +1614,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf_res_prev_active = res;
     }
+    pu_t2 = ggml_time_us();
 
     // set the input data for the input tensors
     {
@@ -1622,7 +1626,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    pu_t3 = ggml_time_us();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const int64_t pu_t4 = ggml_time_us();
+    {
+        static std::atomic<int64_t> pu_n{0}, pu_mem{0}, pu_build{0}, pu_inp{0}, pu_comp{0};
+        const int64_t n = ++pu_n;
+        pu_mem   += pu_t1 - pu_t0;
+        pu_build += pu_t2 - pu_t1;
+        pu_inp   += pu_t3 - pu_t2;
+        pu_comp  += pu_t4 - pu_t3;
+        if (n % 20 == 0) {
+            LLAMA_LOG_WARN("PUBATCH n=%lld tokens=%d mem_apply=%.2fms build_graph=%.2fms set_inputs=%.2fms graph_compute=%.2fms total=%.2fms\n",
+                (long long) n, (int) ubatch.n_tokens,
+                pu_mem/(double)n/1000.0, pu_build/(double)n/1000.0,
+                pu_inp/(double)n/1000.0, pu_comp/(double)n/1000.0,
+                (pu_mem+pu_build+pu_inp+pu_comp)/(double)n/1000.0);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

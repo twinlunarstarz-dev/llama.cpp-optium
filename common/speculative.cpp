@@ -1948,8 +1948,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        // For chained implementations, only the implementation that produced the draft
+        // should update its state. Other implementations should not update pending_h.
+        if (is_other) {
             return;
         }
 
@@ -2384,10 +2390,15 @@ struct common_speculative {
     // list of implementations to use and their states
     std::vector<std::unique_ptr<common_speculative_impl>> impls;
 
-    // which implementaion was used for a given seq_id
-    std::vector<common_speculative_impl *> impl_last;
+    // which implementations contributed to the draft for a given seq_id
+    // for chained implementations (e.g., MTP -> ngram-mod), multiple implementations contribute
+    std::vector<std::vector<common_speculative_impl *>> impl_last;
 
     std::vector<double> synth_probs;
+
+    // chain prompts for pipelined speculative decoding (MTP -> ngram-mod, etc.)
+    // chain_prompts[seq_id] = original prompt + drafts from previous implementations
+    std::vector<llama_tokens> chain_prompts;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -2939,10 +2950,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls       = */ std::move(impls),
-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs = */ {},
+        /* .dparams       = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls         = */ std::move(impls),
+        /* .impl_last     = */ std::vector<std::vector<common_speculative_impl *>>(n_seq),
+        /* .synth_probs   = */ {},
+        /* .chain_prompts = */ std::vector<llama_tokens>(n_seq),
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3023,6 +3035,34 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    // Clear contributors from previous draft round
+    for (auto & contrib_vec : spec->impl_last) {
+        contrib_vec.clear();
+    }
+
+    // Initialize chain prompts with copies of original prompts
+    // chain_prompts[seq_id] will accumulate drafts from previous implementations
+    if (spec->chain_prompts.size() != dparams.size()) {
+        spec->chain_prompts.resize(dparams.size());
+    }
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        if (dparams[seq_id].prompt) {
+            spec->chain_prompts[seq_id] = *dparams[seq_id].prompt;
+        } else {
+            spec->chain_prompts[seq_id].clear();
+        }
+    }
+
+    // Store original prompt pointers and id_last/pos0 for restoration
+    std::vector<const llama_tokens *> original_prompts(dparams.size());
+    std::vector<llama_token> original_id_last(dparams.size());
+    std::vector<llama_pos> original_pos0(dparams.size());
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        original_prompts[seq_id] = dparams[seq_id].prompt;
+        original_id_last[seq_id] = dparams[seq_id].id_last;
+        original_pos0[seq_id] = dparams[seq_id].pos0;
+    }
+
     {
         int n_drafting = 0;
 
@@ -3035,65 +3075,149 @@ void common_speculative_draft(common_speculative * spec) {
         }
 
         if (n_drafting == 0) {
-            return;
-        }
-    }
-
-    for (auto & impl : spec->impls) {
-        {
-            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            impl->draft(dparams);
-            impl->n_call_draft++;
-        }
-
-        int n_drafting = 0;
-
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-            auto & dp = dparams[seq_id];
-
-            if (!dp.drafting) {
-                continue;
+                return;
             }
 
-            auto & result = *dp.result;
+            // Accumulated results across all chained implementations
+            std::vector<llama_tokens> accumulated_results(dparams.size());
+            std::vector<std::vector<std::vector<llama_token_data>>> accumulated_result_qs(dparams.size());
 
-            // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
-                dp.drafting = false;
-
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
-
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
+            bool first_impl = true;
+            for (auto & impl : spec->impls) {
+                // For chained implementations (not the first), use the chain prompt
+                if (!first_impl) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                        auto & dp = dparams[seq_id];
+                        if (dp.drafting && !spec->chain_prompts[seq_id].empty()) {
+                            dp.prompt = &spec->chain_prompts[seq_id];
+                            // id_last becomes the last token of the chain prompt
+                            dp.id_last = spec->chain_prompts[seq_id].back();
+                            // pos0 becomes the position after the chain prompt
+                            dp.pos0 = original_pos0[seq_id] + (llama_pos)(spec->chain_prompts[seq_id].size() - original_prompts[seq_id]->size());
                         }
                     }
                 }
 
-                if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
+                // For chained implementations, use a temporary result to avoid overwriting previous tokens
+                std::vector<llama_tokens> temp_results(dparams.size());
+                std::vector<std::vector<std::vector<llama_token_data>>> temp_result_qs(dparams.size());
+                if (!first_impl) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                        auto & dp = dparams[seq_id];
+                        if (dp.drafting) {
+                            // Point to temporary result for this implementation
+                            dp.result = &temp_results[seq_id];
+                            if (dp.result_q) {
+                                dp.result_q = &temp_result_qs[seq_id];
+                            }
+                        }
+                    }
+                }
 
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
+                {
+                    common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+                    impl->draft(dparams);
+                    impl->n_call_draft++;
+                }
 
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
+                int n_drafting = 0;
+
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                    auto & dp = dparams[seq_id];
+
+                    if (!dp.drafting) {
+                        continue;
+                    }
+
+                    auto & result = *dp.result;
+
+                    // a new draft has been sampled
+                    if (dp.drafting && !result.empty()) {
+                        // Keep drafting flag true if there are more implementations to chain
+                        // This allows subsequent implementations to extend the draft
+                        bool is_last_impl = (&impl == &spec->impls.back());
+                        if (is_last_impl) {
+                            dp.drafting = false;
+                        }
+
+                        if (dp.n_max > 0) {
+                            if (!result.empty() && (int) result.size() > dp.n_max) {
+                                SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+                                result.resize(dp.n_max);
+
+                                // trim the candidates only if the drafter produced them (n-gram drafters do not)
+                                if (dp.result_q && !dp.result_q->empty()) {
+                                    dp.result_q->resize(dp.n_max);
+                                }
+                            }
+                        }
+
+                        if (!result.empty()) {
+                            SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                                    common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+                                    impl.get()->n_call_draft, result.size());
+
+                            // track all implementations that contributed to the draft for this sequence
+                            spec->impl_last[seq_id].push_back(impl.get());
+
+                            impl->n_gen_drafts++;
+                            impl->n_gen_tokens += result.size();
+
+                            // For chained implementations, append new tokens to the accumulated result
+                            if (!first_impl) {
+                                accumulated_results[seq_id].insert(
+                                    accumulated_results[seq_id].end(),
+                                    result.begin(), result.end()
+                                );
+                                // Point dp.result to the accumulated result for next iteration
+                                dp.result = &accumulated_results[seq_id];
+                                if (dp.result_q && !temp_result_qs[seq_id].empty()) {
+                                    accumulated_result_qs[seq_id].insert(
+                                        accumulated_result_qs[seq_id].end(),
+                                        temp_result_qs[seq_id].begin(), temp_result_qs[seq_id].end()
+                                    );
+                                    dp.result_q = &accumulated_result_qs[seq_id];
+                                }
+                            } else {
+                                // First implementation - initialize accumulated result
+                                accumulated_results[seq_id] = result;
+                                if (dp.result_q && !dp.result_q->empty()) {
+                                    accumulated_result_qs[seq_id] = *dp.result_q;
+                                }
+                                dp.result = &accumulated_results[seq_id];
+                                if (dp.result_q) {
+                                    dp.result_q = &accumulated_result_qs[seq_id];
+                                }
+                            }
+
+                            // Append generated drafts to chain prompt for next implementation
+                            spec->chain_prompts[seq_id].insert(
+                                spec->chain_prompts[seq_id].end(),
+                                result.begin(), result.end()
+                            );
+                        }
+                    }
+
+                    if (dp.drafting) {
+                        n_drafting++;
+                    }
+                }
+
+                // Restore original prompt pointers and id_last/pos0 for next iteration
+                if (!first_impl) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                        dparams[seq_id].prompt = original_prompts[seq_id];
+                        dparams[seq_id].id_last = original_id_last[seq_id];
+                        dparams[seq_id].pos0 = original_pos0[seq_id];
+                    }
+                }
+
+                first_impl = false;
+
+                if (n_drafting == 0) {
+                    break;
                 }
             }
-
-            if (dp.drafting) {
-                n_drafting++;
-            }
-        }
-
-        if (n_drafting == 0) {
-            break;
-        }
     }
 
     // these sequences failed to generate a draft
@@ -3107,14 +3231,17 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
-    common_speculative_impl * impl = spec->impl_last[seq_id];
+    const auto & contributors = spec->impl_last[seq_id];
 
-    if (impl == nullptr) {
+    if (contributors.empty()) {
         GGML_ASSERT(n_accepted == 0);
         return;
     }
 
-    {
+    // For chained implementations, ALL contributors need to update their state based on
+    // the verified tokens (is_other=false). The first contributor gets stats tracking.
+    bool first = true;
+    for (auto * impl : contributors) {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 
         if (impl->n_acc_tokens_per_pos.size() < n_accepted) {
@@ -3130,13 +3257,27 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             impl->n_acc_tokens += n_accepted;
         }
 
+        // All contributors get is_other=false since they all contributed to the verified draft
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+
+        // Only track stats for the first contributor (maintains backward compatibility for print_stats)
+        if (first) {
+            first = false;
+        }
     }
 
-    // accept with the rest of the implementations, using is_other == true
+    // Also call accept for non-contributing implementations with is_other=true
+    // (for cases where not all implementations in the chain ran)
     for (auto & impl_other : spec->impls) {
-        if (impl_other.get() != impl) {
+        bool is_contributor = false;
+        for (auto * contrib : contributors) {
+            if (impl_other.get() == contrib) {
+                is_contributor = true;
+                break;
+            }
+        }
+        if (!is_contributor) {
             impl_other->accept(seq_id, n_accepted, true);
         }
     }

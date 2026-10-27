@@ -143,6 +143,17 @@ struct llama_model_loader {
     std::deque<std::string> moe_pattern_strings; // stable refs: overrides store raw c_str()
     std::unique_ptr<moe_placement_plan> moe_plan;
     moe_ram_arena * moe_arena = nullptr; // owned by g_moe_ram_arena
+    // Expert file offsets are captured while tensors are created, but the RAM
+    // arena is only built afterwards (placement needs the full tensor set).
+    // Queue the metadata here and replay it into arena->disk_meta on creation.
+    struct moe_pending_capture {
+        int layer;
+        std::string tensor_type;
+        size_t base_offset;
+        size_t stride;
+        uint16_t shard_idx;
+    };
+    std::vector<moe_pending_capture> moe_pending_capture;
 
     gguf_context_ptr metadata_ptr;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
@@ -189,7 +200,7 @@ struct llama_model_loader {
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
 
     // Capture file offset for RAM-tier expert tensor
-    void capture_expert_file_offset(const char * tensor_name, size_t file_offset, size_t tensor_size, struct ggml_tensor * cur, uint16_t shard_idx = 0);
+    void capture_expert_file_offset(const char * tensor_name, size_t file_offset, size_t tensor_size, const struct ggml_tensor * cur, uint16_t shard_idx = 0);
 
     llama_model_loader(
         struct gguf_context * metadata,
@@ -460,6 +471,13 @@ struct moe_ram_arena {
     // Direct pread of one expert (any tier) into dst; returns bytes read, 0 on miss.
     // Thread-safe for concurrent use: read-only map + positional pread.
     size_t read_expert_direct(int layer, const char * tensor_type, int expert, void * dst);
+
+    // Bulk variant: coalesces adjacent experts into long sequential reads and
+    // scatters them to per-expert destinations. Prompt batches touch most of a
+    // tensor, so per-expert reads leave the drive at ~80 MB/s; sequential spans
+    // reach the device limit.
+    size_t read_experts_bulk(int layer, const char * tensor_type,
+                             const int * experts, void * const * dsts, int n);
 
     // Prefetch expert asynchronously (non-blocking)
     void prefetch_expert(int layer, int expert, const char * tensor_type = nullptr);

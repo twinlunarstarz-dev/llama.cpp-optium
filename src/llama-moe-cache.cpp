@@ -160,6 +160,23 @@ static bool moe_profile_write(const std::string & path, int32_t n_layer, int32_t
         total_tokens += prev_tokens;
     }
 
+    // Keep a running tally without letting it grow without bound. Scaling every
+    // counter by the same factor preserves the relative expert ranking, which is
+    // the only thing placement uses.
+    constexpr uint32_t MOE_PROFILE_COUNT_CAP = 1000000000u; // 1e9
+    uint32_t peak = 0;
+    for (uint32_t v : total) {
+        peak = std::max(peak, v);
+    }
+    if (peak >= MOE_PROFILE_COUNT_CAP) {
+        const uint32_t div = (peak / (MOE_PROFILE_COUNT_CAP / 4u)) + 1u;
+        for (uint32_t & v : total) {
+            v = v / div;
+        }
+        total_tokens = total_tokens / div;
+        LLAMA_LOG_INFO("llama_moe_cache: profile counts scaled by 1/%u (peak %u) to stay bounded\n", div, peak);
+    }
+
     std::error_code ec;
     const std::filesystem::path fp(path);
     if (!fp.parent_path().empty()) {
@@ -438,6 +455,7 @@ struct llama_moe_cache::impl {
     uint64_t profile_flush_interval_s = 60;
     uint64_t profile_flush_calls      = 0;
     uint64_t profile_tokens_at_flush  = 0;
+    int64_t  prev_batch_tokens = 0; // request boundary detection: prompt batch after a decode batch starts a new request
 
     // copy() is invoked from the scheduler for several layers at once, so the
     // counters and the periodic profile write must be serialised. Without this
@@ -998,37 +1016,21 @@ struct llama_moe_cache::impl {
                             }
                         }
                         const int f0 = f;
-                        std::atomic<int32_t> next(0);
-                        std::atomic<bool> any_fail(false);
-                        auto worker = [&]() {
-                            for (;;) {
-                                const int32_t k = next.fetch_add(1);
-                                if (k >= ci) {
-                                    break;
-                                }
-                                uint8_t * dstp = stage_base + (size_t) f0*K*es + (size_t) k*es;
-                                if (ids[k] < 0) {
-                                    continue;
-                                }
-                                if (arena->read_expert_direct(il, wtype, ids[k], dstp) == 0) {
-                                    any_fail.store(true);
-                                    break;
-                                }
+                        std::vector<int>   bulk_ids;
+                        std::vector<void *> bulk_dst;
+                        bulk_ids.reserve((size_t) ci);
+                        bulk_dst.reserve((size_t) ci);
+                        for (int32_t k = 0; k < ci; ++k) {
+                            if (ids[k] < 0) {
+                                continue;
                             }
-                        };
-                        if (n_workers <= 1) {
-                            worker();
-                        } else {
-                            std::vector<std::thread> pool;
-                            for (int t = 1; t < n_workers; ++t) {
-                                pool.emplace_back(worker);
-                            }
-                            worker();
-                            for (auto & th : pool) {
-                                th.join();
-                            }
+                            bulk_ids.push_back(ids[k]);
+                            bulk_dst.push_back(stage_base + (size_t) f0*K*es + (size_t) k*es);
                         }
-                        if (any_fail.load()) {
+                        const size_t bulk_ok = arena->read_experts_bulk(il, wtype,
+                                bulk_ids.data(), bulk_dst.data(), (int) bulk_ids.size());
+                        const bool any_fail = bulk_ok != bulk_ids.size();
+                        if (any_fail) {
                             // mmap fallback copies for the failed chunk
                             for (int32_t k = 0; k < ci; ++k) {
                                 const int32_t e = ids[k];
@@ -1131,6 +1133,9 @@ struct llama_moe_cache::impl {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return nullptr;
         }
+        // The copy path may never run once the cache is warm, so the periodic
+        // profile flush has to be driven from here as well.
+        const_cast<impl *>(this)->maybe_flush_profile();
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
@@ -1253,6 +1258,18 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // Write the profile only at a request boundary: a prompt batch that
+        // follows a decode batch means the previous request finished, so flush
+        // its accumulated counts before this request's tokens are counted.
+        {
+            const int64_t n_batch_tokens = n_expert_used > 0
+                ? (int64_t) ids.size() / (int64_t) n_expert_used : 1;
+            if (n_batch_tokens > 1 && prev_batch_tokens == 1) {
+                flush_profile();
+            }
+            prev_batch_tokens = n_batch_tokens;
+        }
+
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
@@ -1360,36 +1377,18 @@ struct llama_moe_cache::impl {
                         }
                         dev.stage_outstd[f] = false;
                     }
-                    std::atomic<size_t> next(c0);
-                    std::atomic<bool> any_fail(false);
-                    auto worker = [&]() {
-                        for (;;) {
-                            const size_t k = next.fetch_add(1);
-                            if (k >= c0 + ci) {
-                                return;
-                            }
-                            void * dstp = stage_base + (size_t) f*K*expert_size + (k - c0)*expert_size;
-                            if (arena->read_expert_direct(il, tensor_type, fills[k].expert, dstp) == 0) {
-                                any_fail.store(true);
-                                return;
-                            }
-                        }
-                    };
-                    // decode fills are usually 1-4 experts: spawning a pool costs
-                    // more than the preads themselves, so run those inline
-                    if (n_workers <= 1 || ci <= 4) {
-                        worker();
-                    } else {
-                        std::vector<std::thread> pool;
-                        for (int t = 1; t < n_workers; ++t) {
-                            pool.emplace_back(worker);
-                        }
-                        worker();
-                        for (auto & th : pool) {
-                            th.join();
-                        }
+                    std::vector<int>   bulk_ids;
+                    std::vector<void *> bulk_dst;
+                    bulk_ids.reserve(ci);
+                    bulk_dst.reserve(ci);
+                    for (size_t k = c0; k < c0 + ci; ++k) {
+                        bulk_ids.push_back(fills[k].expert);
+                        bulk_dst.push_back(stage_base + (size_t) f*K*expert_size + (k - c0)*expert_size);
                     }
-                    if (any_fail.load()) {
+                    const size_t bulk_ok = arena->read_experts_bulk(il, tensor_type,
+                            bulk_ids.data(), bulk_dst.data(), (int) bulk_ids.size());
+                    const bool any_fail = bulk_ok != bulk_ids.size();
+                    if (any_fail) {
                         // no file metadata for this layer/type: mmap fallback
                         for (size_t k = c0; k < c0 + ci; ++k) {
                             const size_t bank_es = bank->nb[2];
@@ -1465,7 +1464,6 @@ struct llama_moe_cache::impl {
             }
         }
 
-        maybe_flush_profile();
         return true;
     }
 

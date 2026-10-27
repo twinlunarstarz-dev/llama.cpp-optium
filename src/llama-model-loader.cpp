@@ -900,14 +900,18 @@ llama_model_loader::llama_model_loader(
             return 0;
         };
 
-        n_layer = (int) get_u64("qwen4exp.block_count");
-        if (n_layer == 0) n_layer = (int) get_u64("llama.block_count");
-
-        n_expert = (int) get_u64("qwen4exp.expert_count");
-        if (n_expert == 0) n_expert = (int) get_u64("llama.expert_count");
-
-        n_expert_used = (int) get_u64("qwen4exp.expert_used_count");
-        if (n_expert_used == 0) n_expert_used = (int) get_u64("llama.expert_used_count");
+        // Arch-agnostic: GGUF stores these as "<arch>.expert_count" etc. Do not
+        // hardcode qwen4exp - the same path must serve deepseek2/3/4, llama, ...
+        auto get_arch_u64 = [&](const char * suffix) -> uint64_t {
+            std::string key = arch_name.empty() ? std::string() : arch_name + "." + suffix;
+            uint64_t v = key.empty() ? 0 : get_u64(key.c_str());
+            if (v == 0) v = get_u64((std::string("llama.") + suffix).c_str());
+            if (v == 0) v = get_u64((std::string("qwen4exp.") + suffix).c_str());
+            return v;
+        };
+        n_layer       = (int) get_arch_u64("block_count");
+        n_expert      = (int) get_arch_u64("expert_count");
+        n_expert_used = (int) get_arch_u64("expert_used_count");
 
         if (n_layer > 0 && n_expert > 0 && n_expert_used > 0) {
             // 'auto' must be resolved here too: the cache resolves it for pinning,
@@ -1055,6 +1059,14 @@ llama_model_loader::llama_model_loader(
                 } else {
                     moe_arena = arena_new.get();
                     g_moe_ram_arena = moe_arena; // most recently initialised (compat)
+                    for (const auto & pc : moe_pending_capture) {
+                        auto & dm = moe_arena->disk_meta[std::make_pair(pc.layer, pc.tensor_type)];
+                        dm.base_offset = pc.base_offset;
+                        dm.stride      = pc.stride;
+                        dm.shard_idx   = pc.shard_idx;
+                    }
+                    LLAMA_LOG_INFO("MoE capture: replayed %zu expert tensor layouts into arena\n",
+                                   moe_pending_capture.size());
                     g_moe_arenas[{ (int) n_layer, (int) n_expert }] = std::move(arena_new);
                     fprintf(stderr, "TRACE ar2: arena init ok\n");
                 }
@@ -1581,8 +1593,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // lazy mode. VRAM-tier layers keep normal eager placement (weights must
     // be uploaded to the device).
     bool moe_lazy = false;
-    if (moe_plan && tn.bid >= 0 && tn.suffix && strcmp(tn.suffix, "weight") == 0) {
-        bool is_expert_tensor = false;
+    bool is_expert_tensor = false;
+    if (tn.bid >= 0 && tn.suffix && strcmp(tn.suffix, "weight") == 0) {
         switch (tn.tensor) {
             case LLM_TENSOR_FFN_GATE_EXPS:
             case LLM_TENSOR_FFN_UP_EXPS:
@@ -1593,7 +1605,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             default:
                 break;
         }
-        if (is_expert_tensor) {
+    }
+    if (moe_plan && is_expert_tensor) {
+        {
             if (!moe_plan->expert_tier.empty() && moe_plan->n_expert > 0) {
                 const size_t base = (size_t) tn.bid * moe_plan->n_expert;
                 for (int e = 0; e < moe_plan->n_expert; ++e) {
@@ -1612,6 +1626,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if ((flags & TENSOR_READ_LAZY) || moe_lazy) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), moe_lazy);
+    }
+
+    // Capture the on-disk expert layout here, at tensor creation. Expert tensors
+    // take the lazy path and are not iterated by load_all_data, so capturing
+    // only there left disk_meta empty and forced every fill down the mmap path.
+    if (is_expert_tensor && !no_alloc) {
+        const llama_tensor_weight * w = get_weight(tn.str().c_str());
+        if (w != nullptr) {
+            capture_expert_file_offset(tn.str().c_str(), w->offs, ggml_nbytes(cur), cur, w->idx);
+        }
     }
 
     ggml_tensor t_meta = *cur;
@@ -1954,6 +1978,12 @@ bool llama_model_loader::load_all_data(
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            {
+                static std::atomic<int> dbg_nw{0};
+                if (dbg_nw.fetch_add(1) < 8) {
+                    LLAMA_LOG_WARN("MOELOAD_SKIP no weight for %s\n", ggml_get_name(cur));
+                }
+            }
             continue;
         }
 
@@ -3022,7 +3052,10 @@ bool moe_ram_arena::init(size_t capacity_mib, const moe_placement_plan & plan, i
     // Open the GGUF file once. Every RAM-tier expert is served by pread() at
     // its tensor offset; nothing is copied to a separate cache file and the
     // model is not faulted in through mmap.
-    model_fd = open(model_path, O_RDONLY);
+    model_fd = open(model_path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (model_fd < 0) {
+        model_fd = open(model_path, O_RDONLY | O_CLOEXEC);
+    }
     if (model_fd < 0) {
         LLAMA_LOG_ERROR("moe_ram_arena: failed to open model file '%s'\n", model_path);
         return false;
@@ -3099,9 +3132,20 @@ bool moe_ram_arena::init_sharded(size_t capacity_mib, const moe_placement_plan &
         char path[4096];
         const ssize_t nlen = readlink(link, path, sizeof(path) - 1);
         int dfd = -1;
+        bool direct = false;
         if (nlen > 0) {
             path[nlen] = '\0';
-            dfd = open(path, O_RDONLY | O_CLOEXEC);
+            // Expert reads want O_DIRECT: the drive runs at NVMe speed and the
+            // page cache stays free for the rest of the system.
+            dfd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+            direct = dfd >= 0;
+            if (dfd < 0) {
+                dfd = open(path, O_RDONLY | O_CLOEXEC);
+            }
+        }
+        if (dfd >= 0) {
+            LLAMA_LOG_INFO("moe_ram_arena: shard %d opened %s\n", (int) shard_fds.size(),
+                           direct ? "O_DIRECT" : "buffered (O_DIRECT unsupported)");
         }
         if (dfd < 0) {
             dfd = dup(fd);   // fallback: works if the shard was not O_DIRECT
@@ -3197,6 +3241,9 @@ void * moe_ram_arena::load_expert(int layer, int expert, const char * tensor_typ
     return nullptr;
 }
 
+// Defined below; declared here because ensure_experts_loaded precedes it.
+static ssize_t moe_pread_dio(int fd, void * dst, size_t size, off_t off);
+
 bool moe_ram_arena::ensure_experts_loaded(int layer, const char * tensor_type, const int * expert_ids, int n_experts) {
     // Collect the experts that need a pread, then serve them with parallel preads:
     // one serial pread per expert made decode wait ~1.4 s per ubatch on NVMe models.
@@ -3247,28 +3294,50 @@ bool moe_ram_arena::ensure_experts_loaded(int layer, const char * tensor_type, c
         return false;
     }
 
-    // pread(2) is positional and thread-safe on the shared fds; each job writes a
-    // disjoint slice of the combined buffer, so no lock is needed in the workers
-    const int n_workers = (int) std::min<size_t>(jobs.size(),
-            (size_t) std::max(1u, std::thread::hardware_concurrency() / 2));
+    // Coalesce consecutive experts into one sequential pread. A layer/type tensor
+    // is one contiguous region in the GGUF, so N adjacent experts are N*stride
+    // contiguous bytes; reading them as one span is what lets the drive run at
+    // NVMe speed instead of issuing 512 small requests.
+    std::sort(jobs.begin(), jobs.end(), [](const job & a, const job & b) {
+        return a.fd != b.fd ? a.fd < b.fd : a.offset < b.offset;
+    });
+    struct run { int fd; size_t offset; size_t size; uint8_t * dst; };
+    std::vector<run> runs;
+    runs.reserve(jobs.size());
+    for (const auto & j : jobs) {
+        if (!runs.empty()) {
+            run & r = runs.back();
+            if (r.fd == j.fd && r.offset + r.size == j.offset && r.dst + r.size == j.dst) {
+                r.size += j.size;
+                continue;
+            }
+        }
+        runs.push_back({ j.fd, j.offset, j.size, j.dst });
+    }
+
+    // pread(2) is positional and thread-safe on the shared fds; each run writes a
+    // disjoint slice of the combined buffer, so no lock is needed in the workers.
+    // NVMe needs queue depth, so use more workers than the old /2 heuristic.
+    const int n_workers = (int) std::min<size_t>(runs.size(),
+            (size_t) std::max(4u, std::min(32u, std::thread::hardware_concurrency())));
     std::atomic<size_t> next(0);
     auto worker = [&]() {
         for (;;) {
             const size_t k = next.fetch_add(1);
-            if (k >= jobs.size()) {
+            if (k >= runs.size()) {
                 return;
             }
-            job & j = jobs[k];
-            ssize_t got = pread(j.fd, j.dst, j.size, j.offset);
-            if (got != (ssize_t) j.size) {
+            const run & r = runs[k];
+            const ssize_t got = moe_pread_dio(r.fd, r.dst, r.size, (off_t) r.offset);
+            if (got != (ssize_t) r.size) {
                 LLAMA_LOG_ERROR("moe_ram_arena: pread failed for L%d %s: %zd of %zu (fd=%d off=%lld errno=%d %s)\n",
-                                layer, tensor_type, got, j.size, j.fd, (long long) j.offset, errno, strerror(errno));
+                                layer, tensor_type, got, r.size, r.fd,
+                                (long long) r.offset, errno, strerror(errno));
             }
-            moe_drop_pagecache(j.fd, j.offset, j.size);
         }
     };
     // a handful of experts is cheaper to read inline than to hand to a fresh pool
-    if (n_workers <= 1 || jobs.size() <= 4) {
+    if (n_workers <= 1 || runs.size() <= 2) {
         worker();
     } else {
         std::vector<std::thread> pool;
@@ -3372,31 +3441,88 @@ moe_ram_arena::~moe_ram_arena() {
 }
 
 // Capture file offset for RAM-tier expert tensor and create combined buffers
-void llama_model_loader::capture_expert_file_offset(const char * tensor_name, size_t file_offset, size_t tensor_size, struct ggml_tensor * cur, uint16_t shard_idx) {
-    if (!moe_plan || !moe_arena) {
-        return; // MoE placement not enabled
+void llama_model_loader::capture_expert_file_offset(const char * tensor_name, size_t file_offset, size_t tensor_size, const struct ggml_tensor * cur, uint16_t shard_idx) {
+    {
+        static std::atomic<int> dbg_enter{0};
+        if (dbg_enter.fetch_add(1) < 8) {
+            LLAMA_LOG_WARN("MOECAP_ENTER %s off=%zu size=%zu ne2=%lld\n", tensor_name, file_offset, tensor_size,
+                           cur ? (long long) cur->ne[2] : -1LL);
+        }
+    }
+    if (!moe_plan) {
+        // Placement is decided after tensors are created; record the layout now
+        // and let the arena replay it. Expert count comes from the tensor.
+        if (cur == nullptr) {
+            return;
+        }
+        int layer = -1;
+        const char * p = strstr(tensor_name, "blk.");
+        if (p == nullptr || sscanf(p, "blk.%d.", &layer) != 1 || layer < 0) {
+            return;
+        }
+        const char * f = strstr(tensor_name, ".ffn_");
+        if (f == nullptr) {
+            return;
+        }
+        f += 5;
+        std::string tensor_type;
+        if      (strncmp(f, "gate_up_exps", 12) == 0) tensor_type = "gate_up";
+        else if (strncmp(f, "gate_exps",     9) == 0) tensor_type = "gate";
+        else if (strncmp(f, "up_exps",       7) == 0) tensor_type = "up";
+        else if (strncmp(f, "down_exps",     9) == 0) tensor_type = "down";
+        else return;
+        moe_pending_capture.push_back({ layer, tensor_type, file_offset, (size_t) cur->nb[2], shard_idx });
+        return;
     }
 
     const auto & plan = *moe_plan;
-    auto & arena = *moe_arena;
 
-    // Parse tensor name: blk.L.ffn_{gate,up,down}_exps.weight (one tensor holds
-    // all experts; expert e lives at file_offset + e*nb[2]).
+    // Parse tensor name: blk.L.ffn_{gate,up,down,gate_up}_exps.weight. One tensor
+    // holds all experts; expert e lives at file_offset + e*nb[2]. Match on the
+    // suffix instead of sscanf so fused gate_up and any future arch work.
     int layer = -1;
-    char ffn_type[32];
-    if (sscanf(tensor_name, "blk.%d.ffn_%31[^_]_exps.weight", &layer, ffn_type) != 2 || layer < 0) {
+    {
+        const char * p = strstr(tensor_name, "blk.");
+        if (p == nullptr || sscanf(p, "blk.%d.", &layer) != 1 || layer < 0) {
+            return;
+        }
+    }
+    const char * f = strstr(tensor_name, ".ffn_");
+    if (f == nullptr) {
         return;
     }
-    if (!cur || cur->ne[2] != (int64_t) plan.n_expert) {
-        return;
-    }
+    f += 5; // skip ".ffn_"
 
     std::string tensor_type;
-    if      (strcmp(ffn_type, "gate")    == 0) tensor_type = "gate";
-    else if (strcmp(ffn_type, "up")      == 0) tensor_type = "up";
-    else if (strcmp(ffn_type, "down")    == 0) tensor_type = "down";
-    else if (strcmp(ffn_type, "gate_up") == 0) tensor_type = "gate_up";
+    if      (strncmp(f, "gate_up_exps", 12) == 0) tensor_type = "gate_up";
+    else if (strncmp(f, "gate_exps",     9) == 0) tensor_type = "gate";
+    else if (strncmp(f, "up_exps",       7) == 0) tensor_type = "up";
+    else if (strncmp(f, "down_exps",     9) == 0) tensor_type = "down";
     else return;
+
+    if (!cur) {
+        return;
+    }
+    // The plan is still being assembled while tensors are created (n_expert can
+    // legitimately be 0 here). Record the layout first; validation happens when
+    // the arena replays it.
+    if (moe_arena == nullptr) {
+        moe_pending_capture.push_back({ layer, tensor_type, file_offset, (size_t) cur->nb[2], shard_idx });
+        return;
+    }
+    // plan.n_expert is still 0 while the plan is being assembled; the tensor's
+    // own ne[2] is authoritative then. A real mismatch (plan populated) only
+    // matters for slot registration, not for offset metadata.
+    const bool ne_mismatch = plan.n_expert > 0 && cur->ne[2] != (int64_t) plan.n_expert;
+    if (ne_mismatch) {
+        // Split-expert GGUFs store a subset per shard. Record what we can, but
+        // make it visible: a silent return here is what hid the mmap fallback.
+        static std::atomic<int> dbg_ne{0};
+        if (dbg_ne.fetch_add(1) < 8) {
+            LLAMA_LOG_WARN("%s: expert tensor %s has ne[2]=%lld but plan expects %d experts\n",
+                           __func__, tensor_name, (long long) cur->ne[2], (int) plan.n_expert);
+        }
+    }
 
     // Only RAM-tier layers get a host arena buffer. VRAM-tier experts are
     // resident on the device; DISK-tier experts are pread'd on demand.
@@ -3420,6 +3546,30 @@ void llama_model_loader::capture_expert_file_offset(const char * tensor_name, si
                            (long long) cur->ne[2], (int) plan.n_expert, plan.expert_tier.size());
         }
     }
+    // The arena may not exist yet: tensors are created before placement is
+    // finalised. Queue the layout and replay it when the arena comes up.
+    if (moe_arena == nullptr) {
+        moe_pending_capture.push_back({ layer, tensor_type, file_offset, (size_t) cur->nb[2], shard_idx });
+        return;
+    }
+    moe_ram_arena & arena = *moe_arena;
+    {
+        // Record first: a partial-shard mismatch must not lose the offsets.
+        std::lock_guard<std::mutex> lock(arena.mutex);
+        auto & dm = arena.disk_meta[std::make_pair(layer, tensor_type)];
+        dm.base_offset = file_offset;
+        dm.stride      = (size_t) cur->nb[2];
+        dm.shard_idx   = shard_idx;
+    }
+    // plan.n_expert is populated late (load_all_data), while expert tensors are
+    // created earlier. The tensor's own ne[2] is authoritative at this point, so
+    // registration can happen immediately instead of waiting for a replay that
+    // has already run (that ordering left combined_buffers permanently empty).
+    const int64_t n_exp = plan.n_expert > 0 ? (int64_t) plan.n_expert : cur->ne[2];
+    if (ne_mismatch || n_exp <= 0) {
+        return;
+    }
+
     // Always record offset metadata so fills can pread directly into pinned
     // staging instead of faulting through the mmap view - even for layers
     // where only some experts are RAM-resident (partial-combined blocks too)
@@ -3435,7 +3585,7 @@ void llama_model_loader::capture_expert_file_offset(const char * tensor_name, si
     }
 
     const size_t stride = cur->nb[2];
-    const size_t per_expert = tensor_size / (size_t) plan.n_expert;
+    const size_t per_expert = tensor_size / (size_t) n_exp;
     if (per_expert != stride) {
         LLAMA_LOG_WARN("moe_ram_arena: %s: per-expert %zu != stride %zu\n", tensor_name, per_expert, stride);
     }
@@ -3444,8 +3594,9 @@ void llama_model_loader::capture_expert_file_offset(const char * tensor_name, si
 
     auto key = std::make_pair(layer, tensor_type);
     auto it = arena.combined_buffers.find(key);
-    if (it == arena.combined_buffers.end()) {
-        const size_t need = stride * (size_t) plan.n_expert;
+    const bool first_capture = it == arena.combined_buffers.end();
+    if (first_capture) {
+        const size_t need = stride * (size_t) n_exp;
         if (arena.used_bytes + need > arena.capacity_bytes) {
             LLAMA_LOG_WARN("moe_ram_arena: %s needs %.2f MiB, arena full (%.2f/%.2f MiB), skipped\n",
                 tensor_name, need/1048576.0, arena.used_bytes/1048576.0, arena.capacity_bytes/1048576.0);
@@ -3458,12 +3609,16 @@ void llama_model_loader::capture_expert_file_offset(const char * tensor_name, si
         cb.expert_size  = stride;
         cb.stride       = stride;
         cb.buffer.reserve(need); // lazy: pages are touched only when pread fills them; eager resize zero-fills 16 GiB at load and OOMs the host
-        cb.resident.assign((size_t) plan.n_expert, false);
+        cb.resident.assign((size_t) n_exp, false);
         it = arena.combined_buffers.find(key);
     }
 
+    if (!first_capture) {
+        return; // slots for this layer/type are already registered
+    }
+
     moe_combined_buffer & cb = it->second;
-    for (int e = 0; e < plan.n_expert; ++e) {
+    for (int64_t e = 0; e < n_exp; ++e) {
         moe_ram_slot slot;
         slot.layer       = layer;
         slot.expert      = e;
@@ -3477,7 +3632,146 @@ void llama_model_loader::capture_expert_file_offset(const char * tensor_name, si
     }
 
     LLAMA_LOG_INFO("moe_ram_arena: L%d %s %zu experts, %.2f MiB, file offset %zu\n",
-        layer, tensor_type.c_str(), (size_t) plan.n_expert, (double)(stride * plan.n_expert)/1048576.0, file_offset);
+        layer, tensor_type.c_str(), (size_t) n_exp, (double)(stride * n_exp)/1048576.0, file_offset);
+}
+
+// O_DIRECT requires the offset, length and buffer to be aligned to the device
+// block size. Expert strides are not block aligned, so read an aligned superset
+// into a per-thread bounce buffer and copy out the requested slice. This keeps
+// expert traffic off the page cache entirely (no 20+ GiB of Linux "cache"
+// competing with the arena) while still issuing large sequential reads.
+static ssize_t moe_pread_dio(int fd, void * dst, size_t size, off_t off) {
+    constexpr size_t A = 4096;
+    static thread_local void * raw = nullptr;
+    static thread_local size_t raw_sz = 0;
+
+    const size_t a_off = (size_t) off & ~(A - 1);
+    const size_t head  = (size_t) off - a_off;
+    const size_t need  = ((head + size + A - 1) / A) * A;
+
+    if (raw_sz < need) {
+        if (raw != nullptr) {
+            free(raw);
+        }
+        if (posix_memalign(&raw, A, need) != 0) {
+            raw = nullptr;
+            raw_sz = 0;
+            return -1;
+        }
+        raw_sz = need;
+    }
+
+    size_t done = 0;
+    while (done < need) {
+        const ssize_t got = pread(fd, (uint8_t *) raw + done, need - done, (off_t) (a_off + done));
+        if (got < 0) {
+            return -1;
+        }
+        if (got == 0) {
+            break; // EOF: the tail alignment may extend past the end of the shard
+        }
+        done += (size_t) got;
+    }
+    if (done < head + size) {
+        return -1;
+    }
+    memcpy(dst, (uint8_t *) raw + head, size);
+    return (ssize_t) size;
+}
+
+size_t moe_ram_arena::read_experts_bulk(int layer, const char * tensor_type,
+                                         const int * experts, void * const * dsts, int n) {
+    if (n <= 0) {
+        return 0;
+    }
+    const auto key = std::make_pair(layer, std::string(tensor_type ? tensor_type : ""));
+    auto it = disk_meta.find(key);
+    if (it == disk_meta.end()) {
+        return 0;
+    }
+    const moe_disk_tensor & dm = it->second;
+    const int fd = (dm.shard_idx < shard_fds.size()) ? shard_fds[dm.shard_idx] : model_fd;
+    if (fd < 0) {
+        return 0;
+    }
+
+    // Order by expert id so adjacent experts become one contiguous span.
+    std::vector<int> order((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return experts[a] < experts[b]; });
+
+    struct span { int first; int count; size_t off; };
+    std::vector<span> spans;
+    for (int k = 0; k < n; ) {
+        const int e0 = experts[order[k]];
+        int cnt = 1;
+        while (k + cnt < n && experts[order[k + cnt]] == e0 + cnt) {
+            cnt++;
+        }
+        spans.push_back({ k, cnt, dm.base_offset + (size_t) e0 * dm.stride });
+        k += cnt;
+    }
+
+    // Big spans are worth parallelising; tiny ones are cheaper inline.
+    const int n_workers = (int) std::min<size_t>(spans.size(),
+            (size_t) std::max(4u, std::min(32u, std::thread::hardware_concurrency() * 2)));
+    std::atomic<size_t> next(0);
+    std::atomic<size_t> ok(0);
+    auto worker = [&]() {
+        for (;;) {
+            const size_t si = next.fetch_add(1);
+            if (si >= spans.size()) {
+                return;
+            }
+            const span & sp = spans[si];
+            const size_t bytes = (size_t) sp.count * dm.stride;
+            if (sp.count == 1) {
+                if (moe_pread_dio(fd, dsts[order[sp.first]], dm.stride, (off_t) sp.off) == (ssize_t) dm.stride) {
+                    ok.fetch_add(1);
+                }
+                continue;
+            }
+            // One sequential read for the whole span, then scatter.
+            static thread_local void * raw = nullptr;
+            static thread_local size_t raw_sz = 0;
+            constexpr size_t A = 4096;
+            const size_t need = ((bytes + A - 1) / A) * A;
+            if (raw_sz < need) {
+                if (raw) free(raw);
+                if (posix_memalign(&raw, A, need) != 0) { raw = nullptr; raw_sz = 0; continue; }
+                raw_sz = need;
+            }
+            size_t done = 0;
+            bool bad = false;
+            while (done < bytes) {
+                const ssize_t got = pread(fd, (uint8_t *) raw + done, need - done, (off_t) (sp.off + done));
+                if (got <= 0) { bad = true; break; }
+                done += (size_t) got;
+            }
+            if (bad) {
+                continue;
+            }
+            for (int j = 0; j < sp.count; ++j) {
+                memcpy(dsts[order[sp.first + j]], (uint8_t *) raw + (size_t) j * dm.stride, dm.stride);
+            }
+            ok.fetch_add((size_t) sp.count);
+        }
+    };
+    if (n_workers <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> pool;
+        for (int t = 1; t < n_workers; ++t) {
+            pool.emplace_back(worker);
+        }
+        worker();
+        for (auto & th : pool) {
+            th.join();
+        }
+    }
+    return ok.load();
 }
 
 size_t moe_ram_arena::read_expert_direct(int layer, const char * tensor_type, int expert, void * dst) {
@@ -3501,7 +3795,7 @@ size_t moe_ram_arena::read_expert_direct(int layer, const char * tensor_type, in
         return 0;
     }
     const size_t off = dm.base_offset + (size_t) expert * dm.stride;
-    ssize_t got = pread(fd, dst, dm.stride, off);
+    ssize_t got = moe_pread_dio(fd, dst, dm.stride, (off_t) off);
     if (got != (ssize_t) dm.stride) {
         static std::mutex rd_mu;
         static std::set<std::pair<int, std::string>> rd_note;
@@ -3512,7 +3806,6 @@ size_t moe_ram_arena::read_expert_direct(int layer, const char * tensor_type, in
         }
         return 0;
     }
-    moe_drop_pagecache(fd, off, dm.stride);
     return (size_t) got;
 }
 

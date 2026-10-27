@@ -1296,9 +1296,29 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
+        // A per-layer embedding table can be tens of GiB. MADV_WILLNEED over its
+        // rows pulls pages into the page cache and never evicts them, which both
+        // starves the process and serialises the disk. Only prefetch tables that
+        // are small enough to be worth warming; LLAMA_PLE_PREFETCH_MAX_MIB=0
+        // disables the cap, -1 disables prefetch entirely.
+        static const long ple_prefetch_max_mib = []() {
+            const char * e = getenv("LLAMA_PLE_PREFETCH_MAX_MIB");
+            return e ? atol(e) : 2048L;
+        }();
+
+        const size_t ple_bytes = ple ? ggml_nbytes(ple) : 0;
+        const bool prefetch = model.can_prefetch.count(ple) &&
+                              ple_prefetch_max_mib > 0 &&
+                              ple_bytes <= (size_t) ple_prefetch_max_mib * 1024 * 1024;
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
+        } else if (ple && model.can_prefetch.count(ple)) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LLAMA_LOG_INFO("%s: skipping PLE prefetch: table is %.1f MiB (cap %ld MiB)\n",
+                        __func__, ple_bytes / (1024.0 * 1024.0), ple_prefetch_max_mib);
+            }
         }
     }
 
