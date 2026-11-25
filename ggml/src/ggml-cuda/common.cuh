@@ -256,7 +256,12 @@ static const char * cu_get_error_str(CUresult err) {
             static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = { false };                         \
             const int   id                                                = ggml_cuda_get_device();            \
             if (!shared_memory_limit_raised[id]) {                                                             \
-                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
+                /* sm_75 and older cannot raise the dynamic shared memory limit above 48 KiB; a failed set     \
+                 * leaves a sticky error that aborts the next kernel launch, so clear it and defer */          \
+                const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes); \
+                if (err != cudaSuccess) {                                                                      \
+                    (void) cudaGetLastError();                                                                 \
+                }                                                                                              \
                 shared_memory_limit_raised[id] = true;                                                         \
             }                                                                                                  \
         } while (0)

@@ -650,7 +650,12 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             params.mmproj.path = finalize(plan.mmproj);
         });
     }
-    if (!plan.mtp.local_path.empty() && !had_spec_url) {
+    // only attach the discovered MTP head when draft-mtp is actually requested; a preset that
+    // asks for a different speculation method must not pay for a draft context it will never use
+    const bool want_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    if (want_mtp && !plan.mtp.local_path.empty() && !had_spec_url) {
         tasks.emplace_back(plan.mtp, opts, [&]() {
             // only fall back to the discovered MTP head when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {

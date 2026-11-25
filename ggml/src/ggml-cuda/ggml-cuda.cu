@@ -442,6 +442,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       device_vram_mib);
 #else
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
+        // pre-Volta/turing report the opt-in maximum without the 1 KiB the driver reserves,
+        // so requesting the reported amount as dynamic shared memory fails at launch
+        if (prop.major < 8) {
+            info.devices[id].smpbo -= 1024;
+        }
         info.devices[id].cc = 100*prop.major + 10*prop.minor;
         if (info.devices[id].virtual_index == 0) {
             info.devices[id].prefer_fp32_acc = should_use_fp32_acc(prop, info.devices[id].cc);

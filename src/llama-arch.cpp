@@ -7,6 +7,7 @@
 #include <vector>
 
 static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+    { LLM_ARCH_DORY,             "dory"             },
     { LLM_ARCH_CLIP,             "clip"             }, // dummy, only used by llama-quantize
     { LLM_ARCH_LLAMA,            "llama"            },
     { LLM_ARCH_LLAMA4,           "llama4"           },
@@ -395,7 +396,17 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ROPE_DIMENSION_SECTIONS,        "%s.rope.dimension_sections"              },
     { LLM_KV_ROPE_SECTION_ORDER,             "%s.rope.section_order"                   },
     { LLM_KV_ROPE_FREQ_BASE,                 "%s.rope.freq_base"                       },
-    { LLM_KV_ROPE_FREQ_BASE_SPATIAL,         "%s.rope.freq_base_spatial"               },
+
+    { LLM_KV_INPUT_LAYER_COUNT,       "%s.input_layer_count"       },
+    { LLM_KV_RECURRENT_LAYER_COUNT,   "%s.recurrent_layer_count"   },
+    { LLM_KV_OUTPUT_LAYER_COUNT,      "%s.output_layer_count"      },
+    { LLM_KV_RECURRENT_KV_CACHE_MODE, "%s.recurrent_kv_cache_mode" },
+    { LLM_KV_LAYER_PATTERN,           "%s.layer_pattern"           },
+    { LLM_KV_ROPE_PROFILE,            "%s.rope.profile"            },
+    { LLM_KV_ROPE_FREQ_BASE_2,        "%s.rope.freq_base_2"        },
+    { LLM_KV_INIT_STD,                "%s.init_std"                },
+    { LLM_KV_ALPHA_INIT,              "%s.alpha_init"              },
+    { LLM_KV_GATE_INIT,               "%s.gate_init"               },    { LLM_KV_ROPE_FREQ_BASE_SPATIAL,         "%s.rope.freq_base_spatial"               },
     { LLM_KV_ROPE_FREQ_BASE_SWA,             "%s.rope.freq_base_swa"                   },
     { LLM_KV_ROPE_SCALE_LINEAR,              "%s.rope.scale_linear"                    },
     { LLM_KV_ROPE_SCALING_TYPE,              "%s.rope.scaling.type"                    },
@@ -544,7 +555,13 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_OUTPUT_NORM,                            "output_norm" },
     { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
     { LLM_TENSOR_OUTPUT,                                 "output" },
-    { LLM_TENSOR_OUTPUT_RES_QUERY,                       "output_res_query" },
+
+    { LLM_TENSOR_RESIDUAL_ALPHA,  "blk.%d.residual_alpha"  },
+    { LLM_TENSOR_ATTN_QK_SCALE,   "blk.%d.attn_qk_scale"   },
+    { LLM_TENSOR_ATTN_GATE_SCALE, "blk.%d.attn_gate_scale" },
+    { LLM_TENSOR_FFN_GATE_SCALE,  "blk.%d.ffn_gate_scale"  },
+    { LLM_TENSOR_FFN_UP_SCALE,    "blk.%d.ffn_up_scale"    },
+    { LLM_TENSOR_OUTPUT_SCALE,    "output_scale"           },    { LLM_TENSOR_OUTPUT_RES_QUERY,                       "output_res_query" },
     { LLM_TENSOR_ROPE_FREQS,                             "rope_freqs" },
     { LLM_TENSOR_HRM_Z_L_INIT,                           "hrm.z_l_init" },
     { LLM_TENSOR_ATTN_NORM,                              "blk.%d.attn_norm" },
@@ -974,6 +991,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
 // example: https://github.com/ggml-org/llama.cpp/pull/17548
 //
 static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+    {LLM_TENSOR_RESIDUAL_ALPHA,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}}, 
+    {LLM_TENSOR_ATTN_QK_SCALE,   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}}, 
+    {LLM_TENSOR_ATTN_GATE_SCALE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}}, 
+    {LLM_TENSOR_FFN_GATE_SCALE,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}}, 
+    {LLM_TENSOR_FFN_UP_SCALE,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}}, 
+    {LLM_TENSOR_OUTPUT_SCALE,    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_CPY}}, 
     {LLM_TENSOR_TOKEN_EMBD,                 {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_POS_EMBD,                   {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_TOKEN_TYPES,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},

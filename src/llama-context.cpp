@@ -2906,6 +2906,15 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    if (model.arch == LLM_ARCH_DORY) {
+        // shared weights do not reflect the expanded recurrent graph size
+        res = std::max<uint32_t>(res, 128u*model.hparams.n_layer());
+    }
+    if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // the looped graph rebuilds the core block per pass and carries a convolution state per layer,
+        // far above the per-tensor budget the default estimate assumes
+        res = std::max<uint32_t>(res, 32u*model.n_tensors());
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

@@ -1019,6 +1019,11 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
         return true;
     }
 
+    // a plain copy has no compute backend requirement: every buffer type can hold the destination
+    if (op == GGML_OP_CPY) {
+        return true;
+    }
+
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead()*8,
         /*.mem_buffer =*/ NULL,

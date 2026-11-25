@@ -155,6 +155,36 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
+struct llama_model_dory : public llama_model_base {
+    llama_model_dory(const llama_model_params & params) : llama_model_base(params) {}
+    uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
+    float init_std = 0.0f, alpha_init = 0.0f, gate_init = 0.0f;
+    float theta_1 = 0.0f, theta_2 = 0.0f;
+    std::string pattern;
+    std::string recurrent_kv_cache_mode = "per_loop";
+    std::vector<uint32_t> profile;
+    std::vector<int> physical;
+    std::vector<int> cache_layer;
+    // upstream llama_model_base declares neither hook; dory keeps them as plain members
+    uint32_t n_layer_physical() const { return n_input + n_recurrent + n_output; }
+    int layer_physical(int il) const { return physical.at(il); }
+    struct scales {
+        ggml_tensor * alpha = nullptr;
+        ggml_tensor * sqk = nullptr;
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * suv_gate = nullptr;
+        ggml_tensor * suv_up = nullptr;
+    };
+    std::vector<scales> scale;
+    ggml_tensor * logit_scale = nullptr;
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    struct graph : public llm_graph_context {
+        graph(const llama_model_dory & model, const llm_graph_params & params);
+    };
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_llama : public llama_model_base {
     llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2626,10 +2656,10 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     // the layers stored in the file
-    virtual int n_layer_phys() const { return hparams.n_layer(); }
+    virtual uint32_t n_layer_physical() const { return hparams.n_layer(); }
+    virtual int      layer_physical(int il) const { return il; }
 
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
@@ -2642,7 +2672,8 @@ struct llama_model_inkling2 : public llama_model_base {
     };
 
     struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
+        const llama_model_inkling2 & model;
+        graph(const llama_model_inkling2 & model, const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
@@ -2658,11 +2689,11 @@ struct llama_model_inkling2 : public llama_model_base {
     protected:
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
-        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+        graph(const llama_model_inkling2 & model, const llm_graph_params & params, no_build) : model(model), llm_graph_context(params) {}
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
-        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        // cache slot il of physical layer ip; messages [n_embd, LOOP_CTRL_COUNT, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
                 ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
@@ -2673,12 +2704,6 @@ struct llama_model_inkling2 : public llama_model_base {
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
-
-        // the normalized state stacks of mix(), keyed by their tensors
-        ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
-        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
-
-        std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
@@ -2691,8 +2716,11 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
 
-    int n_layer_phys() const override { return n_phys; }
+    uint32_t n_layer_physical() const override { return (uint32_t) n_phys; }
     int layer_phys(int il) const;
+    // cache slot -> physical layer, the base class asks for it when it places a
+    // per-layer device or buffer; without this the slot index is used directly
+    int layer_physical(int il) const override { return layer_phys(il); }
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -2705,7 +2733,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     std::vector<loop_layer> loop_layers;
 
     struct graph : public llama_model_inkling2::graph {
-        graph(const llm_graph_params & params);
+        graph(const llama_model_inkling2_loop & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

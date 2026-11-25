@@ -7,13 +7,42 @@ int llama_model_inkling2_loop::layer_phys(int il) const {
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_hparams(ml);
 
-    ml.get_key(LLM_KV_LOOP_START,     core_start);
-    ml.get_key(LLM_KV_LOOP_END,       core_end);
-    ml.get_key(LLM_KV_LOOP_COUNT,     n_passes);
-    ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
-    ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
+    if (!ml.get_key(LLM_KV_LOOP_COUNT, n_passes, false)) {
+        // checkpoints tagged with the base architecture use the reference key names and store
+        // the loop-expanded block count in block_count
+        ml.get_key(std::string("inkling2.num_loops"),          n_passes,   false);
+        ml.get_key(std::string("inkling2.loop.core_start"),    core_start, false);
+        ml.get_key(std::string("inkling2.loop.core_end"),      core_end,   false);
+        ml.get_key(std::string("inkling2.loop.gate_rank"),     gate_rank,  false);
+    } else {
+        ml.get_key(LLM_KV_LOOP_START,     core_start);
+        ml.get_key(LLM_KV_LOOP_END,       core_end);
+        ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
+    }
+    ml.get_key(LLM_KV_LOOP_VARYING, varying, false);
 
     n_phys = hparams.n_layer();
+
+    // block_count may already include the loop-expanded slots; the physical layer count is the
+    // highest block index that the file actually stores
+    if (n_passes > 1 && core_end > core_start) {
+        uint32_t n_file = 0;
+        for (const auto & entry : ml.weights_map) {
+            const std::string & name = entry.first;
+            if (name.size() < 6 || name.compare(0, 4, "blk.") != 0) {
+                continue;
+            }
+            const size_t dot = name.find('.', 4);
+            if (dot == std::string::npos || dot == 4) {
+                continue;
+            }
+            const uint32_t il = (uint32_t) std::strtoul(name.substr(4, dot - 4).c_str(), nullptr, 10);
+            n_file = std::max(n_file, il + 1);
+        }
+        if (n_file > 0 && n_file < n_phys) {
+            n_phys = n_file;
+        }
+    }
     const uint32_t block = hparams.attn_res_block_size;
     // a fixed loop needs at least 2 passes, a variable loop at least 1
     if (n_passes < (varying ? 1u : 2u) || !gate_rank || !core_start || core_start >= core_end || core_end > (uint32_t) n_phys ||
@@ -70,22 +99,17 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+llama_model_inkling2_loop::graph::graph(const llama_model_inkling2_loop & model, const llm_graph_params & params) : llama_model_inkling2::graph(model, params, no_build{}) {
     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start = m.core_start;
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
-
-    // DSpark target features are indexed by layer visit, not by cache slot
-    int visit = 0;
-
     for (int il = 0; il < start; ++il) {
-        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
 
@@ -104,7 +128,6 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
-            res->t_layer_inp[visit++] = cur;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
@@ -115,9 +138,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     }
 
     for (int il = end; il < m.n_phys; ++il) {
-        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
-    GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);
 }
