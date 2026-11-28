@@ -17,6 +17,7 @@ set(LLAMA_CORE_SOURCES
     llama-context.cpp
     llama-train-quant.cpp
     llama-train-quant-fused.cpp
+    llama-train-pager.cpp
     llama-cparams.cpp
     llama-grammar.cpp
     llama-graph.cpp
