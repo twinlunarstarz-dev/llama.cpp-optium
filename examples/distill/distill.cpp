@@ -197,7 +197,26 @@ int main(int argc, char ** argv) {
     struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);
     ggml_build_forward_expand(gf, loss);
 
+    const int n_nodes_fwd = gf->n_nodes;
     ggml_build_backward_expand(copt, gf, nullptr);
+
+    // Anti-aliasing: a forward tensor produced in place has its buffer reusable after its last
+    // forward use, but the VJP that reads it runs later, so the allocator can hand the backward a
+    // clobbered buffer. Pin every in-place forward result that a backward node consumes.
+    {
+        size_t n_pinned = 0;
+        for (int j = n_nodes_fwd; j < gf->n_nodes; ++j) {
+            ggml_tensor * node = gf->nodes[j];
+            for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr; ++s) {
+                ggml_tensor * src = node->src[s];
+                if (src->view_src == nullptr) continue;
+                if (src->flags & GGML_TENSOR_FLAG_OUTPUT) continue;
+                ggml_set_output(src);
+                ++n_pinned;
+            }
+        }
+        printf("anti-aliasing: pinned %zu in-place forward tensors consumed by the backward\n", n_pinned);
+    }
     printf("backward expanded: n_nodes=%d n_leafs=%d\n", gf->n_nodes, gf->n_leafs);
 
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
