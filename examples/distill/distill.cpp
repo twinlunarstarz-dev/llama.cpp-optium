@@ -222,9 +222,25 @@ int main(int argc, char ** argv) {
     for (ggml_tensor * t : segs) ggml_set_param(t);
 
     struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);
+    // ggml_build_backward_expand only consults its grad_accs[] argument for tensors that are graph
+    // *nodes* (ggml.c:7598). Our trainables are weights, i.e. graph leafs, so the array was ignored and
+    // ggml fell back to lazily allocated accumulators that alias the incoming gradient views. Expanding
+    // each parameter into the graph first makes them nodes, so the explicit storage is used.
+    for (ggml_tensor * t : segs) ggml_build_forward_expand(gf, t);
+    printf("param nodes: expanded %zu trainables into the forward graph\n", segs.size());
     ggml_build_forward_expand(gf, loss);
 
     const int n_nodes_fwd = gf->n_nodes;
+    // ggml_opt_build's first move: duplicate the forward graph with force_grads, which promotes the
+    // parameter leafs to nodes. Without it the grad_accs array below is indexed against nodes that do
+    // not contain the parameters, ggml silently falls back to lazily created accumulators, and those
+    // alias the incoming gradient views (measured: get_grad returned 169 objects that were not ours).
+    {
+        struct ggml_cgraph * gb = ggml_graph_dup(copt, gf, /*force_grads=*/true);
+        printf("graph_dup: n_nodes=%d n_leafs=%d (was %d nodes)\n", gb->n_nodes, gb->n_leafs, gf->n_nodes);
+        gf = gb;
+    }
+
     // canonical mechanism, matching ggml_opt_build: give every parameter (and the loss) an explicit
     // F32 accumulator indexed by node, then let the backward write into those exact tensors. Passing
     // nullptr lets ggml invent its own; the two paths differ in which tensor the gradient lands in.
@@ -234,11 +250,33 @@ int main(int argc, char ** argv) {
         struct ggml_tensor * node = gf->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_PARAM) || (node->flags & GGML_TENSOR_FLAG_LOSS)) {
             grad_accs[i] = ggml_new_tensor_4d(copt, GGML_TYPE_F32, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
+            // the accumulator must own storage before the backward is built: ggml_add_or_set takes its
+            // "set" branch on a data-less tensor and replaces the entry with a view of the incoming
+            // gradient, which is the aliasing that produced the NaNs
+            {
+                ggml_backend_buffer_type_t bt = nullptr;
+                if (ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+                    bt = ggml_backend_dev_buffer_type(dev);
+                }
+                if (bt == nullptr) bt = ggml_backend_cpu_buffer_type();
+                ggml_backend_buffer_t gbuf = ggml_backend_buft_alloc_buffer(bt, ggml_nbytes(grad_accs[i]));
+                if (gbuf == nullptr) { printf("grad_accs: allocation failed for %s\n", node->name); return 2; }
+                grad_accs[i]->buffer = gbuf;
+                grad_accs[i]->data   = ggml_backend_buffer_get_base(gbuf);
+            }
             ++n_accs;
         }
     }
     ggml_build_backward_expand(copt, gf, grad_accs.data());
     printf("grad_accs: %zu explicit accumulators\n", n_accs);
+    for (size_t k = 0; k < 3 && k < segs.size(); ++k) {
+        int idx = -1;
+        for (int i = 0; i < gf->n_nodes; ++i) if (gf->nodes[i] == segs[k]) { idx = i; break; }
+        printf("ACCMAP k=%zu %s node_idx=%d flags_PARAM=%d acc_at_idx=%p get_grad=%p\n",
+               k, segs[k]->name, idx, idx >= 0 ? (int) ((gf->nodes[idx]->flags & GGML_TENSOR_FLAG_PARAM) != 0) : -1,
+               idx >= 0 ? (void *) grad_accs[idx] : (void *) nullptr,
+               (void *) ggml_graph_get_grad(gf, segs[k]));
+    }
 
     // Nothing in this graph consumes a gradient: the optimiser step runs on the host, after compute.
     // The allocator therefore sees every accumulator as dead on write and is free to hand its slot to a
@@ -251,6 +289,23 @@ int main(int argc, char ** argv) {
         ++n_grad_pinned;
     }
     printf("grad liveness: pinned %zu accumulators as graph outputs\n", n_grad_pinned);
+    {
+        // the tensors the update actually reads come from ggml_graph_get_grad; make sure those are the
+        // same objects that were just pinned, and pin them too
+        size_t same = 0, diff = 0, n_pin2 = 0;
+        for (size_t k = 0; k < segs.size(); ++k) {
+            ggml_tensor * g = ggml_graph_get_grad(gf, segs[k]);
+            if (!g) continue;
+            bool found = false;
+            for (size_t i = 0; i < grad_accs.size(); ++i) {
+                if (grad_accs[i] == g) { found = true; break; }
+            }
+            if (found) ++same; else ++diff;
+            if (!(g->flags & GGML_TENSOR_FLAG_OUTPUT)) { ggml_set_output(g); ++n_pin2; }
+            if (k < 5) printf("GRADID k=%zu %s addr=%p%s\n", k, segs[k]->name, (void *) g, found ? " (pinned object)" : " (DIFFERENT object)");
+        }
+        printf("grad identity: same=%zu different=%zu newly_pinned=%zu\n", same, diff, n_pin2);
+    }
 
     // Anti-aliasing: a forward tensor produced in place has its buffer reusable after its last
     // forward use, but the VJP that reads it runs later, so the allocator can hand the backward a
@@ -303,6 +358,13 @@ int main(int argc, char ** argv) {
     }
     std::vector<ggml_tensor *> saved_order(gf->nodes, gf->nodes + gf->n_nodes);
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
+
+    // ggml_opt zeroes every gradient accumulator with ggml_graph_reset before each step. The
+    // accumulators created above are backed by freshly allocated VRAM and are reached only through the
+    // views that ggml_add_impl returns, so a name-based sweep misses their storage entirely and the
+    // backward accumulates onto whatever the allocation happened to contain.
+    ggml_graph_reset(gf);
+    printf("graph_reset: gradient accumulators cleared\n");
     {
         // Gradient accumulators land in memory the scheduler has just recycled from the forward pass,
         // which is full of -INFINITY mask bytes and other dead values. ggml_opt zeroes them with
@@ -673,7 +735,7 @@ int main(int argc, char ** argv) {
         }
         std::stable_sort(hits.begin(), hits.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
         printf("NANATTR tensors_with_nan=%zu of %zu\n", hits.size(), segs.size());
-        for (size_t i = 0; i < hits.size() && i < 10; ++i) {
+        for (size_t i = 0; i < hits.size(); ++i) {
             printf("NANATTR   %-40s %zu of %zu\n", hits[i].first.c_str(), hits[i].second.first, hits[i].second.second);
         }
     }
@@ -706,6 +768,12 @@ int main(int argc, char ** argv) {
         const int64_t nelem = ggml_nelements(w);
         struct ggml_tensor * u = ggml_new_tensor_1d(chost, GGML_TYPE_F32, nelem);
         std::vector<float> gh((size_t) nelem);
+        if (k < 3) {
+            fprintf(stderr, "  SHAPE w.ne=%lld g.ne=%lld w.nb=%zu g.nb=%zu nelem=%lld g_type=%s g_view=%s\n",
+                    (long long) ggml_nelements(w), (long long) ggml_nelements(g), ggml_nbytes(w), ggml_nbytes(g),
+                    (long long) nelem, ggml_type_name(g->type),
+                    g->view_src ? g->view_src->name : "-");
+        }
         ggml_backend_tensor_get(g, gh.data(), 0, sizeof(float) * (size_t) nelem);
         fprintf(stderr, "  M3 read grad ok nelem=%lld u_data=%p res=%p\n", (long long) nelem, (void *) u->data, (void *) nullptr);
         double gsum = 0.0;

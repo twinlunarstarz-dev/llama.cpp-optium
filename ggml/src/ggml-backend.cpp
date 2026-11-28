@@ -2993,7 +2993,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
             ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
         }
-        GGML_ASSERT(*cur_backend_id != -1);
+        if (*cur_backend_id == -1) {
+            GGML_LOG_ERROR("ggml_backend_sched: no loaded backend supports node %d: op=%s name='%s' type=%s ne=[%lld,%lld,%lld,%lld]\n",
+                i, ggml_op_name(node->op), node->name ? node->name : "-", ggml_type_name(node->type),
+                (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3]);
+            GGML_ABORT("no backend supports node");
+        }
     }
 
     // pass 5: split graph, find tensors that need to be copied
