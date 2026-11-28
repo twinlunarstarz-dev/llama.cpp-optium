@@ -1,0 +1,255 @@
+// M4 gate (3/3): one real step — forward, cross-entropy loss, backward, in-place update of the
+// quantized payload. llama-distill owns the loop; llama_context only builds and runs graphs.
+
+#include "ggml-impl.h"
+#include "llama.h"
+#include "llama-context.h"
+#include "llama-train-quant.h"
+
+#include <ggml-backend.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+int main(int argc, char ** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const char * model_path = "/mnt/ssd-512/models/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf";
+    const char * corpus     = "/home/twinfinz/.hermes/cache/scratch/m2.txt";
+    int   seq      = 256;
+    int   segment  = 2;
+    int   ngl      = 99;
+    float lr       = 1e-4f;
+    bool  audit    = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if      (a == "-m" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "-f" && i + 1 < argc) corpus     = argv[++i];
+        else if (a == "--seq" && i + 1 < argc) seq     = atoi(argv[++i]);
+        else if (a == "--segment" && i + 1 < argc) segment = atoi(argv[++i]);
+        else if (a == "--ngl" && i + 1 < argc) ngl     = atoi(argv[++i]);
+        else if (a == "--lr" && i + 1 < argc) lr       = (float) atof(argv[++i]);
+        else if (a == "--audit-ops") audit = true;
+    }
+
+    llama_backend_init();
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = ngl;
+    struct llama_model * model = llama_model_load_from_file(model_path, mp);
+    if (!model) { printf("model load failed\n"); return 2; }
+    const struct llama_vocab * vocab = llama_model_get_vocab(model);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx     = seq;
+    cp.n_batch   = seq;
+    cp.n_ubatch  = seq;      // training gradients require the full batch in one ubatch
+    cp.n_threads = 8;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;   // no backward pass for FLASH_ATTN_EXT
+    struct llama_context * ctx = llama_init_from_model(model, cp);
+    if (!ctx) { printf("context init failed\n"); return 2; }
+
+    if (!ctx->opt_prepare_training()) { printf("training mode refused\n"); return 2; }
+
+    // ---- corpus -> tokens ----
+    FILE * f = fopen(corpus, "rb");
+    if (!f) { printf("corpus open failed\n"); return 2; }
+    std::string text;
+    { char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n); }
+    fclose(f);
+
+    std::vector<llama_token> all(text.size() + 32);
+    const int n_tok = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), all.data(), (int32_t) all.size(), true, true);
+    if (n_tok < seq) { printf("corpus too short: %d tokens for seq %d\n", n_tok, seq); return 2; }
+    std::vector<llama_token> tokens(all.begin(), all.begin() + seq);
+
+    // ---- build the training graph ----
+    struct ggml_tensor * inp_tokens = nullptr;
+    struct ggml_tensor * logits     = nullptr;
+    // every token needs a logits row, otherwise the loss has nothing to predict
+    llama_batch batch = llama_batch_init(seq, 0, 1);
+    for (int i = 0; i < seq; ++i) {
+        batch.token[i]     = tokens[i];
+        batch.pos[i]       = i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i]    = 1;
+    }
+    batch.n_tokens = seq;
+
+    if (!ctx->opt_build_graph(batch, &inp_tokens, &logits)) {
+        printf("graph build failed\n"); return 2;
+    }
+    const int64_t n_vocab = logits->ne[0];
+    printf("graph: logits=[%lld,%lld] inp_tokens=%p\n",
+           (long long) logits->ne[0], (long long) logits->ne[1], (void *) inp_tokens);
+
+    // ---- loss: one-hot labels over the same ubatch ----
+    struct ggml_init_params cip = {
+        /*.mem_size =*/ 2048ull * 1024 * 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc =*/ true,
+    };
+    struct ggml_context * copt = ggml_init(cip);
+
+    // ---- phase A: forward only, so the loss has real logits to work on ----
+    struct ggml_tensor * logits_c = ggml_is_contiguous(logits) ? logits : ggml_cont(copt, logits);
+    struct ggml_cgraph * gf_fwd = ggml_new_graph_custom(copt, 65536, /*grads =*/ false);
+    ggml_build_forward_expand(gf_fwd, logits_c);
+    if (!ctx->opt_alloc_and_compute(gf_fwd)) { printf("forward compute failed\n"); return 2; }
+
+    const int64_t n_row = seq;                     // one distribution per token
+    printf("logits: type=%s ne=[%lld,%lld] nbytes=%zu expected=%zu\n", ggml_type_name(logits_c->type),
+           (long long) logits_c->ne[0], (long long) logits_c->ne[1], ggml_nbytes(logits_c),
+           (size_t) (n_vocab * n_row * 4));
+    std::vector<float> lg((size_t) n_vocab * (size_t) n_row);
+    ggml_backend_tensor_get(logits_c, lg.data(), 0, lg.size() * sizeof(float));
+
+    // cross-entropy on the host, and its exact gradient dL/dlogits = (p - onehot)/n_row
+    std::vector<float> seedv(lg.size());
+    double loss_sum = 0.0;
+    for (int64_t r = 0; r < n_row; ++r) {
+        float * row = lg.data() + (size_t) r * (size_t) n_vocab;
+        float mx = row[0];
+        for (int64_t v = 1; v < n_vocab; ++v) if (row[v] > mx) mx = row[v];
+        double z = 0.0;
+        for (int64_t v = 0; v < n_vocab; ++v) { z += exp((double) row[v] - mx); }
+        const llama_token tgt = tokens[(size_t) r];
+        const double lse = log(z) + mx;
+        loss_sum += lse - (double) row[tgt];
+        float * srow = seedv.data() + (size_t) r * (size_t) n_vocab;
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            srow[v] = (float) (exp((double) row[v] - mx) / z);
+        }
+        srow[tgt] -= 1.0f;
+        for (int64_t v = 0; v < n_vocab; ++v) srow[v] /= (float) n_row;
+    }
+    const float loss_val = (float) (loss_sum / (double) n_row);
+
+    // ---- phase B: seed the backward with that gradient and train the segment ----
+    struct ggml_tensor * seed = ggml_new_tensor_4d(copt, GGML_TYPE_F32,
+            logits_c->ne[0], logits_c->ne[1], logits_c->ne[2], logits_c->ne[3]);
+    ggml_set_name(seed, "kd_seed");
+    struct ggml_tensor * loss = ggml_sum(copt, ggml_mul(copt, logits_c, seed));
+    ggml_set_name(loss, "loss");
+    ggml_set_loss(loss);
+
+    // params must be flagged before the forward expand classifies them as nodes
+    std::vector<ggml_tensor *> trainable;
+    ctx->opt_collect_trainable(trainable);
+    const size_t per = (trainable.size() + 2) / 3;
+    std::vector<ggml_tensor *> segs;
+    for (size_t i = 0; i < trainable.size(); ++i) {
+        const int s = (int) (i / per) > 2 ? 2 : (int) (i / per);
+        if (s == segment) segs.push_back(trainable[i]);
+    }
+    printf("segment %d: %zu of %zu trainable tensors\n", segment, segs.size(), trainable.size());
+    for (ggml_tensor * t : segs) ggml_set_param(t);
+
+    struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);
+    ggml_build_forward_expand(gf, loss);
+
+    std::vector<struct ggml_tensor *> grad_accs(ggml_graph_size(gf), nullptr);
+    size_t grad_bytes = 0;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * node = gf->nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_PARAM) == 0) continue;
+        for (ggml_tensor * t : segs) {
+            if (t != node) continue;
+            struct ggml_tensor * g = ggml_new_tensor_4d(copt, GGML_TYPE_F32, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
+            ggml_set_name(g, "grad");
+            grad_accs[i] = g;
+            grad_bytes += ggml_nbytes(g);
+        }
+    }
+    printf("grad accumulators: %zu MiB\n", grad_bytes >> 20);
+
+    ggml_build_backward_expand(copt, gf, grad_accs.data());
+
+    if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
+    ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
+    if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); return 2; }
+
+    float loss_check = NAN;
+    ggml_backend_tensor_get(loss, &loss_check, 0, sizeof(float));
+
+    // ---- assignment audit: any node the scheduler put on the host fails the run ----
+    int n_cpu = 0, n_gpu = 0;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * node = gf->nodes[i];
+        if (node->buffer == nullptr) continue;
+        if (ggml_backend_buft_is_host(ggml_backend_buffer_get_type(node->buffer))) ++n_cpu; else ++n_gpu;
+    }
+    printf("ops: gpu=%d cpu=%d\n", n_gpu, n_cpu);
+    if (audit && n_cpu != 0) { printf("audit refused: %d CPU-assigned nodes\n", n_cpu); return 3; }
+
+    // ---- update the quantized payload in place, no F32 master ----
+    struct ggml_init_params hip = { 1024ull * 1024 * 1024, nullptr, /*no_alloc =*/ false };
+    struct ggml_context * chost = ggml_init(hip);
+    uint64_t rng = 0x243F6A8885A308D3ULL;
+    size_t updated = 0, payload_bytes = 0;
+    double max_abs_update = 0.0;
+
+    for (size_t k = 0; k < segs.size(); ++k) {
+        ggml_tensor * w = segs[k];
+        ggml_tensor * g = nullptr;
+        for (int i = 0; i < gf->n_nodes; ++i) if (grad_accs[i] && gf->nodes[i] == w) { g = grad_accs[i]; break; }
+        if (!g) continue;
+
+        const size_t nb = ggml_nbytes(w);
+        std::vector<uint8_t> payload(nb);
+        ggml_backend_tensor_get(w, payload.data(), 0, nb);
+
+        struct ggml_tensor * wh = ggml_new_tensor_4d(chost, w->type, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
+        if (ggml_nbytes(wh) != nb) {
+            printf("skip %s: host copy %zu B vs payload %zu B\n", w->name, ggml_nbytes(wh), nb);
+            ggml_free(chost); chost = ggml_init(hip);
+            continue;
+        }
+        if (wh->data == nullptr) { printf("skip %s: no host memory\n", w->name); ggml_free(chost); chost = ggml_init(hip); continue; }
+        memcpy(wh->data, payload.data(), nb);
+
+        const int64_t nelem = ggml_nelements(w);
+        struct ggml_tensor * u = ggml_new_tensor_1d(chost, GGML_TYPE_F32, nelem);
+        std::vector<float> gh((size_t) nelem);
+        ggml_backend_tensor_get(g, gh.data(), 0, sizeof(float) * (size_t) nelem);
+        float * up = (float *) u->data;
+        for (int64_t i = 0; i < nelem; ++i) {
+            up[i] = lr * gh[(size_t) i];
+            const double a = fabs((double) up[i]);
+            if (a > max_abs_update) max_abs_update = a;
+        }
+
+        struct ggml_tensor * res = ggml_new_tensor_1d(chost, GGML_TYPE_Q8_0, nelem);
+        if (!llama_train_quant::apply_update_blockwise(wh, u, res, GGML_TYPE_Q8_0, 256, true, &rng)) {
+            printf("update refused for %s (type %s)\n", w->name, ggml_type_name(w->type));
+            return 2;
+        }
+        ggml_backend_tensor_set(w, wh->data, 0, nb);
+
+        const uint8_t * a = payload.data();
+        const uint8_t * b = (const uint8_t *) wh->data;
+        size_t changed = 0;
+        for (size_t i = 0; i < nb; ++i) if (a[i] != b[i]) ++changed;
+        if (changed > 0) ++updated;
+        payload_bytes += nb;
+
+        ggml_free(chost);
+        chost = ggml_init(hip);
+    }
+
+    printf("step: loss=%.6f updated_tensors=%zu/%zu payload=%.2f MiB max_abs_update=%.3e\n",
+           loss_val, updated, segs.size(), payload_bytes / 1048576.0, max_abs_update);
+    const bool ok = std::isfinite(loss_val) && updated > 0 && (!audit || n_cpu == 0);
+
+    ggml_free(chost);
+    ggml_free(copt);
+    llama_batch_free(batch);
+    llama_free(ctx);
+    llama_model_free(model);
+    printf("\nM4 gate (3/3) one real step: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

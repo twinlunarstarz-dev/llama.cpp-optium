@@ -6943,7 +6943,8 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_MEAN: {
             if (src0_needs_grads) {
-                ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, 1.0f/src0->ne[0], 0.0, false));
+                struct ggml_tensor * g = ggml_is_padded_1d(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, 1.0f/src0->ne[0], 0.0, false));
             }
         } break;
         case GGML_OP_REPEAT: {
@@ -6971,6 +6972,10 @@ static void ggml_compute_backward(
                 memcpy(&eps, tensor->op_params, sizeof(float));
                 const float n = (float) src0->ne[0];
                 struct ggml_tensor * g = ggml_rms_norm_back(ctx, grad, src0, eps/n);
+                // ggml_scale only accepts padded rows; the backward graph can hand us a view
+                if (!ggml_is_padded_1d(g)) {
+                    g = ggml_cont(ctx, g);
+                }
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, 1.0f/sqrtf(n), 0.0, false));
             }
         } break;
@@ -7031,7 +7036,8 @@ static void ggml_compute_backward(
             if (src0_needs_grads) {
                 float s;
                 memcpy(&s, tensor->op_params, sizeof(float));
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, s, 0.0, false));
+                struct ggml_tensor * g = ggml_is_padded_1d(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, s, 0.0, false));
             }
         } break;
         case GGML_OP_SET: {

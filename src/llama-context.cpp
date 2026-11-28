@@ -4572,6 +4572,100 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
     ggml_set_param(tensor);
 }
 
+bool llama_context::opt_prepare_training() {
+    if (cparams.n_ubatch != cparams.n_ctx) {
+        LLAMA_LOG_ERROR("%s: n_ubatch (%u) must equal n_ctx (%u): the K and V projections only get "
+                        "gradients when attention reads the current ubatch\n",
+                        __func__, cparams.n_ubatch, cparams.n_ctx);
+        return false;
+    }
+    if (cparams.flash_attn) {
+        LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
+        cparams.flash_attn = false;
+    }
+    cparams.training = true;
+    sched_need_reserve = true;
+    sched_reserve();
+    return true;
+}
+
+bool llama_context::opt_build_graph(const llama_batch & batch, struct ggml_tensor ** out_tokens, struct ggml_tensor ** out_logits) {
+    GGML_ASSERT(out_tokens && out_logits);
+    *out_tokens = nullptr;
+    *out_logits = nullptr;
+
+    if (!cparams.training) {
+        LLAMA_LOG_ERROR("%s: opt_prepare_training() must be called first\n", __func__);
+        return false;
+    }
+
+    balloc_train = std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd());
+    {
+        llama_batch_compat compat(this, batch);
+        if (!balloc_train->init(*compat.batch_ext, model.vocab, true)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+            return false;
+        }
+    }
+
+    mctx_train = memory->init_batch(*balloc_train, cparams.n_ubatch, true);
+    if (!mctx_train || mctx_train->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: could not initialize batch\n", __func__);
+        return false;
+    }
+    if (!mctx_train->apply()) {
+        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+        return false;
+    }
+
+    const auto & ubatch = mctx_train->get_ubatch();
+
+    // every token in the ubatch needs a logits row: the loss reads all of them
+    n_outputs = ubatch.n_tokens;
+
+    auto * res = get_gf_res_prev();
+    const auto gparams = graph_params(res, ubatch, mctx_train.get(), ctx_type_to_graph_type(cparams.ctx_type));
+
+    // the training graph is allocated by the caller, not by the scheduler's decode path
+    gf_res_prev_active = nullptr;
+    res->reset();
+
+    gf_train = model.build_graph(gparams);
+    if (!gf_train) {
+        LLAMA_LOG_ERROR("%s: failed to build the training graph\n", __func__);
+        return false;
+    }
+    // inputs can only be written once the scheduler has given the graph its storage
+    *out_tokens = res->get_inp_tokens();
+    *out_logits = res->get_logits();
+    return *out_tokens != nullptr && *out_logits != nullptr;
+}
+
+void llama_context::opt_collect_trainable(std::vector<struct ggml_tensor *> & out) const {
+    const auto * arch = dynamic_cast<const llama_model_base *>(&model);
+    GGML_ASSERT(arch);
+    arch->collect_trainable(out);
+}
+
+bool llama_context::opt_alloc(struct ggml_cgraph * gf) {
+    ggml_backend_sched_reset(sched.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate the training graph\n", __func__);
+        return false;
+    }
+    if (mctx_train) {
+        get_gf_res_prev()->set_inputs(&mctx_train->get_ubatch());
+    }
+    return true;
+}
+
+bool llama_context::opt_alloc_and_compute(struct ggml_cgraph * gf) {
+    if (!opt_alloc(gf)) {
+        return false;
+    }
+    return graph_compute(gf, true) == GGML_STATUS_SUCCESS;
+}
+
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
     GGML_ASSERT(!opt_ctx);
     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();

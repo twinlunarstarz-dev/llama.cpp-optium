@@ -204,6 +204,14 @@ struct llama_context {
 
     void opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
 
+    // Training, driver-owned. llama-distill keeps the step loop, the loss and the weight update;
+    // the context only builds and executes graphs. These three calls are the whole surface it uses.
+    bool opt_prepare_training();                                        // FA off, training graph, reserve
+    bool opt_build_graph(const llama_batch & batch, struct ggml_tensor ** out_tokens, struct ggml_tensor ** out_logits);
+    bool opt_alloc(struct ggml_cgraph * gf);
+    bool opt_alloc_and_compute(struct ggml_cgraph * gf);
+    void opt_collect_trainable(std::vector<struct ggml_tensor *> & out) const;
+
     // TODO: more flexible combinations of logical/physical batch size and context size
     void opt_epoch(
             ggml_opt_dataset_t      dataset,
@@ -448,6 +456,11 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+
+    // state the driver-owned training path keeps between the build and the compute
+    std::unique_ptr<llama_batch_allocr>        balloc_train;
+    std::unique_ptr<llama_memory_context_i>    mctx_train;
+    struct ggml_cgraph * gf_train = nullptr;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
