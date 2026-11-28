@@ -385,6 +385,34 @@ int main(int argc, char ** argv) {
             ++n_z;
         }
         printf("accumulators zeroed: %zu (skipped %zu without storage)\n", n_z, n_skip);
+
+    // The backward pass creates its own accumulator leaves (named leaf_<n>, op NONE) for parameters that
+    // reach it as graph leaves, and those are NOT the tensors ggml_graph_get_grad returns for the same
+    // parameter. They are allocated inside the scheduler's arena and are never initialised, so the first
+    // accumulation adds onto whatever the arena held. Zero them by name, then verify.
+    {
+        size_t n_leaf_zeroed = 0, n_acc_src0 = 0;
+        for (int j = 0; j < gf->n_leafs; ++j) {
+            ggml_tensor * t = gf->leafs[j];
+            if (t->type != GGML_TYPE_F32 || t->data == nullptr) continue;
+            if (strncmp(t->name, "leaf_", 5) != 0) continue;
+            std::vector<float> z((size_t) ggml_nelements(t), 0.0f);
+            ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
+            ++n_leaf_zeroed;
+        }
+        // the accumulator that the accumulation actually adds onto is the src0 of the "grad for ..." ADD,
+        // and it is reachable only from that node -- it does not appear in gf->leafs
+        for (int j = 0; j < gf->n_nodes; ++j) {
+            ggml_tensor * nd = gf->nodes[j];
+            if (nd->op != GGML_OP_ADD || strncmp(nd->name, "grad for ", 9) != 0) continue;
+            ggml_tensor * a0 = nd->src[0];
+            if (!a0 || a0->op != GGML_OP_NONE || a0->data == nullptr || a0->type != GGML_TYPE_F32) continue;
+            std::vector<float> z((size_t) ggml_nelements(a0), 0.0f);
+            ggml_backend_tensor_set(a0, z.data(), 0, z.size() * sizeof(float));
+            ++n_acc_src0;
+        }
+        printf("zeroed %zu accumulator leaves and %zu grad-ADD src0 accumulators\n", n_leaf_zeroed, n_acc_src0);
+    }
     }
     {
         // Gradient accumulators land in memory the scheduler has just recycled from the forward pass,
@@ -433,6 +461,55 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(dloss, ones.data(), 0, ones.size() * sizeof(float));
     }
     if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); return 2; }
+
+    // Which node wrote the poisoned accumulator? Pointer equality misses views, so look for any tensor
+    // whose data lies inside the accumulator's byte range, then report its finiteness.
+    {
+        ggml_tensor * target = nullptr;
+        for (auto * w : segs) { if (strstr(w->name, "residual_alpha")) { target = w; break; } }
+        ggml_tensor * g = target ? ggml_graph_get_grad(gf, target) : nullptr;
+        if (g && g->data) {
+            const char * base = (const char *) g->data;
+            const size_t span  = ggml_nbytes(g);
+            int hits = 0;
+            for (int j = 0; j < gf->n_nodes && hits < 24; ++j) {
+                ggml_tensor * nd = gf->nodes[j];
+                if (nd->data == nullptr) continue;
+                const char * dp = (const char *) nd->data;
+                if (dp < base || dp >= base + span) continue;
+                size_t nf = 0, ns = 0;
+                if (nd->type == GGML_TYPE_F32) {
+                    const size_t ne = (size_t) ggml_nelements(nd);
+                    ns = ne < 256 ? ne : 256;
+                    if (ns) {
+                        std::vector<float> v(ns);
+                        ggml_backend_tensor_get(nd, v.data(), 0, ns * sizeof(float));
+                        for (float x : v) if (!std::isfinite(x)) ++nf;
+                    }
+                }
+                printf("WRITER j=%d op=%-14s name='%s' off=%zu ne=%lld nonfinite=%zu of %zu\n",
+                       j, ggml_op_name(nd->op), nd->name, (size_t) (dp - base),
+                       (long long) ggml_nelements(nd), nf, ns);
+                for (int si = 0; si < GGML_MAX_SRC && nd->src[si]; ++si) {
+                    ggml_tensor * sc = nd->src[si];
+                    size_t snf = 0, sns = 0;
+                    if (sc->data && sc->type == GGML_TYPE_F32) {
+                        const size_t ne2 = (size_t) ggml_nelements(sc);
+                        sns = ne2 < 256 ? ne2 : 256;
+                        if (sns) {
+                            std::vector<float> v2(sns);
+                            ggml_backend_tensor_get(sc, v2.data(), 0, sns * sizeof(float));
+                            for (float x : v2) if (!std::isfinite(x)) ++snf;
+                        }
+                    }
+                    printf("    src%d op=%-14s name='%s' data=%p nonfinite=%zu of %zu\n",
+                           si, ggml_op_name(sc->op), sc->name, (void *) sc->data, snf, sns);
+                }
+                ++hits;
+            }
+            printf("WRITERS into '%s' grad: %d listed, span=%zu B\n", target->name, hits, span);
+        }
+    }
     ctx->opt_sync();   // the grads are read on the host right after the device finishes
 
     float loss_check = NAN;
