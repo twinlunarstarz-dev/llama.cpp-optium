@@ -4619,6 +4619,8 @@ bool llama_context::opt_build_graph(const llama_batch & batch, struct ggml_tenso
     }
 
     const auto & ubatch = mctx_train->get_ubatch();
+    opt_ubatch     = ubatch;
+    opt_ubatch_set = true;
 
     // every token in the ubatch needs a logits row: the loss reads all of them
     n_outputs = ubatch.n_tokens;
@@ -4629,6 +4631,7 @@ bool llama_context::opt_build_graph(const llama_batch & batch, struct ggml_tenso
     // the training graph is allocated by the caller, not by the scheduler's decode path
     gf_res_prev_active = nullptr;
     res->reset();
+    opt_res = res;
 
     gf_train = model.build_graph(gparams);
     if (!gf_train) {
@@ -4657,8 +4660,10 @@ bool llama_context::opt_alloc(struct ggml_cgraph * gf) {
         LLAMA_LOG_ERROR("%s: failed to allocate the training graph\n", __func__);
         return false;
     }
-    if (mctx_train) {
-        get_gf_res_prev()->set_inputs(&mctx_train->get_ubatch());
+    if (opt_ubatch_set && opt_res) {
+        opt_res->set_inputs(&opt_ubatch);
+    } else {
+        LLAMA_LOG_WARN("%s: opt_build_graph() was not called, no training inputs to set\n", __func__);
     }
     return true;
 }
