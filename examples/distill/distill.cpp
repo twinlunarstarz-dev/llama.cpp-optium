@@ -24,6 +24,7 @@ int main(int argc, char ** argv) {
     float lr       = 1e-4f;
     bool  audit    = false;
     bool  loss_sum_only = false;
+    const char * mp_load = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -35,13 +36,17 @@ int main(int argc, char ** argv) {
         else if (a == "--loss" && i + 1 < argc) loss_sum_only = std::string(argv[++i]) == "sum";
         else if (a == "--lr" && i + 1 < argc) lr       = (float) atof(argv[++i]);
         else if (a == "--audit-ops") audit = true;
+        else if (a == "--load" && i + 1 < argc) mp_load = argv[++i];
     }
 
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
-    mp.load_mode    = LLAMA_LOAD_MODE_NONE;   // the payload is updated in place: mmap weights are not writable
+    // mmap weights are PROT_READ|MAP_SHARED and fault on write, so the trainer promotes each
+    // segment into a private writable buffer before updating it; any load mode is legal.
+    mp.load_mode    = mp_load ? llama_load_mode_from_str(mp_load) : LLAMA_LOAD_MODE_AUTO;
+    printf("requested load_mode = %s\n", llama_load_mode_name(mp.load_mode));
     struct llama_model * model = llama_model_load_from_file(model_path, mp);
     if (!model) { printf("model load failed\n"); return 2; }
     const struct llama_vocab * vocab = llama_model_get_vocab(model);
@@ -152,6 +157,29 @@ int main(int argc, char ** argv) {
         if (s == segment) segs.push_back(trainable[i]);
     }
     printf("segment %d: %zu of %zu trainable tensors\n", segment, segs.size(), trainable.size());
+
+    // mmap weights are PROT_READ|MAP_SHARED and fault on write; copy this segment into private
+    // writable buffers so the in-place update is legal without forcing LOAD_MODE_NONE
+    std::vector<ggml_backend_buffer_t> promoted_bufs;
+    {
+        size_t n_promoted = 0;
+        for (ggml_tensor * t : segs) {
+            if (!t->buffer || !t->data) continue;
+            const char * bn = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+            if (!bn || strncmp(bn, "CPU_Mapped", 10) != 0) continue;
+            const size_t nb = ggml_nbytes(t);
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nb);
+            if (!buf) { printf("promote: allocation of %zu B failed for %s\n", nb, t->name); return 2; }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            memcpy(ggml_backend_buffer_get_base(buf), t->data, nb);
+            promoted_bufs.push_back(buf);
+            t->buffer = buf;
+            t->data   = ggml_backend_buffer_get_base(buf);
+            ++n_promoted;
+        }
+        printf("promote: %zu of %zu segment tensors copied out of the mmap\n", n_promoted, segs.size());
+    }
+
     for (ggml_tensor * t : segs) ggml_set_param(t);
 
     struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);

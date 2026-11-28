@@ -23,6 +23,12 @@ uint64_t fnv1a(const void * data, size_t bytes) {
     return h;
 }
 
+bool is_mapped(const ggml_tensor * t) {
+    if (t->buffer == nullptr) return false;
+    const char * name = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+    return name != nullptr && std::strncmp(name, "CPU_Mapped", 10) == 0;
+}
+
 bool is_device_resident(const ggml_tensor * t) {
     return t->buffer != nullptr && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
 }
@@ -38,6 +44,8 @@ struct llama_train_pager {
     std::vector<size_t> seg_bytes;
 
     std::unordered_map<std::string, std::vector<uint8_t>> boundaries;
+
+    std::vector<ggml_backend_buffer_t> owned;              // writable copies made by promote()
 
     FILE * journal = nullptr;
     int64_t step = 0;
@@ -110,6 +118,9 @@ llama_train_pager * llama_train_pager_init(const struct llama_model * model, con
 void llama_train_pager_free(llama_train_pager * pager) {
     if (pager == nullptr) return;
     if (pager->journal != nullptr) std::fclose(pager->journal);
+    for (ggml_backend_buffer_t b : pager->owned) {
+        ggml_backend_buffer_free(b);
+    }
     delete pager;
 }
 
@@ -224,4 +235,47 @@ uint64_t llama_train_pager_boundary_checksum(const llama_train_pager * pager, ui
 
 int64_t llama_train_pager_step(const llama_train_pager * pager) {
     return pager == nullptr ? -1 : pager->step;
+}
+
+bool llama_train_pager_is_writable(const llama_train_pager * pager, uint32_t seg) {
+    if (pager == nullptr || seg >= pager->segments.size()) return false;
+    for (const ggml_tensor * t : pager->segments[seg]) {
+        if (t->data == nullptr || is_mapped(t)) return false;
+    }
+    return true;
+}
+
+bool llama_train_pager_promote(llama_train_pager * pager, uint32_t seg, size_t * n_promoted,
+                               char * err, size_t err_len) {
+    if (err != nullptr && err_len > 0) err[0] = '\0';
+    if (pager == nullptr || seg >= pager->segments.size()) {
+        if (err && err_len) std::snprintf(err, err_len, "segment %u out of range", seg);
+        return false;
+    }
+    if (n_promoted != nullptr) *n_promoted = 0;
+
+    for (ggml_tensor * t : pager->segments[seg]) {
+        if (!is_mapped(t)) continue;
+
+        const size_t nb = ggml_nbytes(t);
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nb);
+        if (buf == nullptr) {
+            if (err && err_len) std::snprintf(err, err_len, "cannot allocate %zu B for %s", nb, t->name);
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::memcpy(ggml_backend_buffer_get_base(buf), t->data, nb);
+        pager->owned.push_back(buf);
+
+        t->buffer = buf;
+        t->data   = ggml_backend_buffer_get_base(buf);
+        if (n_promoted != nullptr) ++(*n_promoted);
+    }
+    return true;
+}
+
+ggml_tensor * llama_train_pager_tensor(const llama_train_pager * pager, uint32_t seg, uint32_t idx) {
+    if (pager == nullptr || seg >= pager->segments.size() || idx >= pager->segments[seg].size()) return nullptr;
+    return pager->segments[seg][idx];
 }
