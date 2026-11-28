@@ -219,6 +219,13 @@ int main(int argc, char ** argv) {
         printf("promote: %zu of %zu segment tensors copied out of the mmap\n", n_promoted, segs.size());
     }
 
+    // NQP_ONLY=<substr> narrows the trainable set so a single scale family can be isolated
+    if (const char * only = getenv("NQP_ONLY")) {
+        std::vector<ggml_tensor *> keep;
+        for (ggml_tensor * t : segs) if (strstr(t->name, only)) keep.push_back(t);
+        printf("NQP_ONLY=%s: %zu of %zu tensors kept\n", only, keep.size(), segs.size());
+        segs = keep;
+    }
     for (ggml_tensor * t : segs) ggml_set_param(t);
 
     struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);
@@ -364,7 +371,21 @@ int main(int argc, char ** argv) {
     // views that ggml_add_impl returns, so a name-based sweep misses their storage entirely and the
     // backward accumulates onto whatever the allocation happened to contain.
     ggml_graph_reset(gf);
-    printf("graph_reset: gradient accumulators cleared\n");
+    {
+        // ...and then zero the storage we allocated ourselves. The name-based sweeps never reach these
+        // tensors: ggml reaches them only through views, so an accumulator that is never written keeps
+        // whatever the allocation contained.
+        std::vector<float> zeros;
+        size_t n_z = 0, n_skip = 0;
+        for (ggml_tensor * a : grad_accs) {
+            if (a == nullptr) continue;
+            if (a->data == nullptr || a->buffer == nullptr) { ++n_skip; continue; }
+            zeros.assign((size_t) ggml_nelements(a), 0.0f);
+            ggml_backend_tensor_set(a, zeros.data(), 0, sizeof(float) * zeros.size());
+            ++n_z;
+        }
+        printf("accumulators zeroed: %zu (skipped %zu without storage)\n", n_z, n_skip);
+    }
     {
         // Gradient accumulators land in memory the scheduler has just recycled from the forward pass,
         // which is full of -INFINITY mask bytes and other dead values. ggml_opt zeroes them with

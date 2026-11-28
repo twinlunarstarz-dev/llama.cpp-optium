@@ -14,13 +14,28 @@ static ggml_backend_dev_t g_dev = nullptr;
 
 static ggml_tensor * g_param = nullptr;
 static ggml_tensor * build_test(ggml_context * ctx, int which, int * n_out) {
+    if (which == 7) {
+        // Dory's norm: build_gdn_l2_norm emits an rms_norm followed by a scale of sqrt(ne0). This is the
+        // one backward the fork's grad suite cannot validate (it aborts building the test graph).
+        const int NE = 2560;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NE, 2);
+        ggml_set_param(x);
+        g_param = x;
+        ggml_tensor * y = ggml_scale(ctx, ggml_rms_norm(ctx, x, 1e-6f / NE), sqrtf((float) NE));
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NE, 2);
+        ggml_set_name(g, "mul");
+        *n_out = NE;
+        return ggml_sum(ctx, ggml_mul(ctx, y, g));
+    }
     if (which == 0) {
         const int NE = 2560;
-        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NE);
+        // two rows at the real width: the second row is all zeros, which is what a fully gated
+        // attention output looks like before the residual mix
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NE, 2);
         ggml_set_param(x);
         g_param = x;
         ggml_tensor * y = ggml_l2_norm(ctx, x, 1e-6f);
-        ggml_tensor * g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NE);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NE, 2);
         ggml_set_name(g, "mul");
         *n_out = NE;
         return ggml_sum(ctx, ggml_mul(ctx, y, g));
@@ -143,6 +158,11 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
     std::vector<float> gv(np, 0.5f);
     std::vector<float> ones((size_t) ggml_nelements(dL), 1.0f);
     if (param->type == GGML_TYPE_F32) ggml_backend_tensor_set(param, pv.data(), 0, np * sizeof(float));
+    if (which == 0 || which == 7) {
+        std::vector<float> z((size_t) np, 0.0f);
+        const size_t half = (size_t) np / 2;
+        ggml_backend_tensor_set(param, z.data(), half * sizeof(float), (size_t) (np - (int64_t) half) * sizeof(float));
+    }
 
     if (ggml_tensor * m = ggml_get_tensor(ctx, "mul")) {
         const size_t nm = (size_t) ggml_nelements(m);
@@ -202,8 +222,8 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ggml_backend_load_all();
-    const char * names[7] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back", "q5K_matmul", "q5K_dX" };
-    for (int which = 0; which < 7; ++which) {
+    const char * names[8] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back", "q5K_matmul", "q5K_dX", "rms_norm_scaled" };
+    for (int which = 0; which < 8; ++which) {
         std::vector<float> xc, cpu, cuda;
         bool okc = run_case(which, cpu, "CPU", &xc);
         bool okg = run_case(which, cuda, "CUDA0", &xc);
