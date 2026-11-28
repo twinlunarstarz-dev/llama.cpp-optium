@@ -47,6 +47,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
+#include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
@@ -3926,6 +3927,160 @@ static int ggml_cuda_try_fuse_clip_norm(ggml_backend_cuda_context * cuda_ctx, gg
     return 7;
 }
 
+// Inkling 2 situ FFN activation, emitted op by op inside a CUDA split:
+//   SCALE(x,1/b) -> TANH -> SCALE(b) -> MUL[SIGMOID(x)]
+//   -> VIEW(up) -> SCALE(1/lb) -> TANH -> SCALE(lb) -> MUL
+// The up operand arrives as a VIEW of the fused gate_up projection, which is why the
+// softcap fusion declines this chain. Folding all of it into one kernel replaces eight
+// bandwidth-bound launches with one, and the kernel walks the view strides directly.
+static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (getenv("GGML_NO_SITU_FUSE")) {
+        return 0;
+    }
+
+    const ggml_tensor * s0t = cgraph->nodes[i];
+    if (s0t->op != GGML_OP_SCALE || s0t->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (i + 5 >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (cgraph->nodes[i + 1]->op != GGML_OP_UNARY || cgraph->nodes[i + 2]->op != GGML_OP_SCALE ||
+        cgraph->nodes[i + 3]->op != GGML_OP_UNARY || cgraph->nodes[i + 4]->op != GGML_OP_MUL) {
+        return 0;
+    }
+
+    const ggml_tensor * tanh1 = cgraph->nodes[i + 1];
+    const ggml_tensor * s2t   = cgraph->nodes[i + 2];
+    const ggml_tensor * sig   = cgraph->nodes[i + 3];
+    const ggml_tensor * mul1  = cgraph->nodes[i + 4];
+
+    if (ggml_get_unary_op(tanh1) != GGML_UNARY_OP_TANH || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+
+    const ggml_tensor * x = s0t->src[0];
+    if (x == nullptr || tanh1->src[0] != s0t || s2t->src[0] != tanh1 || sig->src[0] != x) {
+        return 0;
+    }
+    if (!((mul1->src[0] == s2t && mul1->src[1] == sig) || (mul1->src[0] == sig && mul1->src[1] == s2t))) {
+        return 0;
+    }
+    if (ggml_get_op_params_f32(s0t, 1) != 0.0f || ggml_get_op_params_f32(s2t, 1) != 0.0f) {
+        return 0;
+    }
+
+    // the up operand may be materialized as a VIEW of the fused gate_up projection
+    int next = i + 5;
+    const ggml_tensor * up_view = nullptr;
+    if (cgraph->nodes[next]->op == GGML_OP_VIEW) {
+        up_view = cgraph->nodes[next];
+        next += 1;
+        if (next + 3 >= cgraph->n_nodes) {
+            return 0;
+        }
+    }
+
+    const ggml_tensor * up = nullptr;
+    float s5 = 0.0f;
+    float s7 = 0.0f;
+
+    int count = 0;
+    if (cgraph->nodes[next]->op == GGML_OP_SCALE && cgraph->nodes[next + 1]->op == GGML_OP_UNARY &&
+        cgraph->nodes[next + 2]->op == GGML_OP_SCALE && cgraph->nodes[next + 3]->op == GGML_OP_MUL) {
+        const ggml_tensor * s5t   = cgraph->nodes[next];
+        const ggml_tensor * tanh2 = cgraph->nodes[next + 1];
+        const ggml_tensor * s7t   = cgraph->nodes[next + 2];
+        const ggml_tensor * dst   = cgraph->nodes[next + 3];
+
+        if (ggml_get_unary_op(tanh2) != GGML_UNARY_OP_TANH) {
+            return 0;
+        }
+        if (s5t->src[0] == nullptr || tanh2->src[0] != s5t || s7t->src[0] != tanh2) {
+            return 0;
+        }
+        if (!((dst->src[0] == mul1 && dst->src[1] == s7t) || (dst->src[0] == s7t && dst->src[1] == mul1))) {
+            return 0;
+        }
+        if (ggml_get_op_params_f32(s5t, 1) != 0.0f || ggml_get_op_params_f32(s7t, 1) != 0.0f) {
+            return 0;
+        }
+        if (up_view != nullptr && s5t->src[0] != up_view) {
+            return 0;
+        }
+        up = s5t->src[0];
+        s5 = ggml_get_op_params_f32(s5t, 0);
+        s7 = ggml_get_op_params_f32(s7t, 0);
+        count = next + 3 - i + 1;
+    } else if (cgraph->nodes[next]->op == GGML_OP_MUL) {
+        const ggml_tensor * dst = cgraph->nodes[next];
+        if (dst->src[0] == nullptr || dst->src[1] == nullptr) {
+            return 0;
+        }
+        if (!((dst->src[0] == mul1) || (dst->src[1] == mul1))) {
+            return 0;
+        }
+        up = (dst->src[0] == mul1) ? dst->src[1] : dst->src[0];
+        count = next - i + 1;
+    } else {
+        return 0;
+    }
+
+    if (count > 10) {
+        return 0;
+    }
+
+    ggml_tensor * dst = cgraph->nodes[i + count - 1];
+
+    // VIEW nodes are no-ops without GGML_TENSOR_FLAG_COMPUTE, so the subgraph check has
+    // to be given the concrete node list with them removed.
+    int idxs[10];
+    enum ggml_op ops[10];
+    int n_idx = 0;
+    for (int k = 0; k < count; ++k) {
+        if (cgraph->nodes[i + k]->op == GGML_OP_VIEW) {
+            continue;
+        }
+        idxs[n_idx] = i + k;
+        ops[n_idx] = cgraph->nodes[i + k]->op;
+        n_idx++;
+    }
+
+    const int out_idx[] = { i + count - 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_idx, ops, out_idx, 1)) {
+        return 0;
+    }
+
+    const float s0 = ggml_get_op_params_f32(s0t, 0);
+    const float s2 = ggml_get_op_params_f32(s2t, 0);
+
+    if (up == nullptr || up == x) {
+        return 0;
+    }
+    if (x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (x->nb[0] != sizeof(float) || up->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (!ggml_are_same_shape(x, up) || !ggml_are_same_shape(x, dst) || !ggml_is_contiguous(dst)) {
+        return 0;
+    }
+
+    if (getenv("GGML_SITU_DEBUG")) {
+        static int n_dbg = 0;
+        if (n_dbg < 20) {
+            fprintf(stderr, "[SITU] fuse #%d i=%d count=%d xc=%d uc=%d ne=%d,%d,%d s0=%g s2=%g s5=%g s7=%g\n",
+                    n_dbg, i, count, (int) ggml_is_contiguous(x), (int) ggml_is_contiguous(up),
+                    (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], s0, s2, s5, s7);
+            n_dbg++;
+        }
+    }
+
+    ggml_cuda_op_situ(*cuda_ctx, x, up, dst, s0, s2, s5, s7);
+    return count - 1;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -3936,6 +4091,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SQR) {
         const int fused = ggml_cuda_try_fuse_clip_norm(cuda_ctx, cgraph, i);
+        if (fused > 0) {
+            return fused;
+        }
+    }
+
+    if (node->op == GGML_OP_SCALE) {
+        const int fused = ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
         if (fused > 0) {
             return fused;
         }
