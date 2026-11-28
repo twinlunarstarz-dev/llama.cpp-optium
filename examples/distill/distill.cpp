@@ -309,6 +309,45 @@ int main(int argc, char ** argv) {
         }
         printf("segs remapped to duplicated param nodes: %zu of %zu (node indices resolved: %zu)\n",
                remapped, segs.size(), resolved);
+        // Does the accumulator the backward actually uses equal the one this driver allocated and zeroed?
+        // If not, the zero lands on storage nothing writes and the update reads uninitialised memory.
+        size_t n_same = 0, n_diff = 0;
+        for (size_t k = 0; k < segs.size(); ++k) {
+            ggml_tensor * g = ggml_graph_get_grad(gf, segs[k]);
+            ggml_tensor * mine = (k < grad_accs.size()) ? grad_accs[k] : nullptr;
+            if (g && mine && g == mine) ++n_same; else ++n_diff;
+            if (k < 2 || (segs[k]->ne[1] == 1 && k < 60)) {
+                fprintf(stderr, "ACCID k=%zu name='%s' ne=[%lld,%lld] grad=%p grad_data=%p mine=%p mine_data=%p %s\n",
+                        k, segs[k]->name, (long long) segs[k]->ne[0], (long long) segs[k]->ne[1],
+                        (void *) g, (void *) (g ? g->data : nullptr),
+                        (void *) mine, (void *) (mine ? mine->data : nullptr),
+                        (g && mine && g == mine) ? "SAME" : "DIFF");
+            }
+        }
+        fprintf(stderr, "ACCID summary: same=%zu diff=%zu of %zu\n", n_same, n_diff, segs.size());
+        {
+            // For the first parameter, find the ADD that accumulates its gradient and compare the storage
+            // the ADD writes against the storage ggml_graph_get_grad hands to the update.
+            ggml_tensor * w0 = segs.empty() ? nullptr : segs[0];
+            if (w0) {
+                char want[160]; snprintf(want, sizeof(want), "grad for %s", w0->name);
+                ggml_tensor * g0 = ggml_graph_get_grad(gf, w0);
+                int found = 0;
+                for (int j = 0; j < gf->n_nodes && found < 4; ++j) {
+                    ggml_tensor * nd = gf->nodes[j];
+                    if (strncmp(nd->name, want, strlen(want)) != 0) continue;
+                    ggml_tensor * a0 = nd->src[0];
+                    fprintf(stderr, "ACCADD j=%d op=%s name='%s' dst=%p dst_data=%p a0='%s' a0_data=%p a0_nbytes=%zu "
+                            "grad_data=%p offset=%lld\n",
+                            j, ggml_op_name(nd->op), nd->name, (void *) nd, (void *) nd->data,
+                            a0 ? a0->name : "-", (void *) (a0 ? a0->data : nullptr),
+                            a0 ? ggml_nbytes(a0) : 0, (void *) (g0 ? g0->data : nullptr),
+                            (long long) ((char *) (g0 ? g0->data : nullptr) - (char *) (a0 ? a0->data : nullptr)));
+                    ++found;
+                }
+                if (!found) fprintf(stderr, "ACCADD none for '%s'\n", w0->name);
+            }
+        }
     }
     for (size_t k = 0; k < 3 && k < segs.size(); ++k) {
         int idx = -1;
