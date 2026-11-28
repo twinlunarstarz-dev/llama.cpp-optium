@@ -11,6 +11,11 @@
 
 #include <ggml.h>
 #include <ggml-cpu.h>
+#include <ggml-backend.h>
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -328,18 +333,65 @@ bool refresh_requantize(struct ggml_tensor * w) {
     return true;
 }
 
-bool has_cuda_update_kernel(enum ggml_type type) {
-    (void) type;
-    return false; // no device twin yet; the CPU path is the correctness baseline
+namespace {
+
+typedef void (*apply_raw_fn)(void *, const float *, void *, int, int64_t, int, void *);
+
+// The CUDA backend is a dynamically loaded shared object in this build, so the kernel
+// entry point is resolved at runtime. Absent library or absent symbol simply means the
+// CPU path stays authoritative.
+apply_raw_fn load_device_apply() {
+    static apply_raw_fn fn = []() -> apply_raw_fn {
+#if defined(__linux__)
+        const char * names[] = { "libggml-cuda.so", "libggml-cuda.so.0" };
+        for (const char * n : names) {
+            void * h = dlopen(n, RTLD_NOW | RTLD_GLOBAL);
+            if (h) {
+                if (void * sym = dlsym(h, "ggml_cuda_apply_update_blockwise_raw")) {
+                    return (apply_raw_fn) sym;
+                }
+            }
+        }
+#endif
+        return nullptr;
+    }();
+    return fn;
 }
 
-// Dispatcher twin. Until the device kernel of M3 lands this is an explicit CPU
-// call, not a silent fallback: callers can tell the difference via
-// has_cuda_update_kernel().
+int device_type_code(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q5_K: return 0;
+        case GGML_TYPE_Q6_K: return 1;
+        case GGML_TYPE_BF16: return 2;
+        case GGML_TYPE_F16:  return 3;
+        default:             return -1;
+    }
+}
+
+} // namespace
+
+bool has_cuda_update_kernel(enum ggml_type type) {
+    return load_device_apply() != nullptr && device_type_code(type) >= 0;
+}
+
+// Dispatcher twin: device kernel when the weight lives in device memory and a kernel
+// exists for its type, CPU reference otherwise. Never silently wrong: if the buffers are
+// host memory the CPU path runs, and has_cuda_update_kernel() tells callers which is which.
 void ggml_cuda_apply_update_blockwise(
         struct ggml_tensor * w, const struct ggml_tensor * u,
         struct ggml_tensor * residual, enum ggml_type residual_type,
         uint32_t block_elems, bool stochastic, uint64_t * rng) {
+    apply_raw_fn fn = load_device_apply();
+    const int code  = device_type_code(w->type);
+    const bool device_resident = u->buffer != nullptr &&
+        !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(u->buffer));
+
+    if (fn && code >= 0 && device_resident && block_elems == 256 && residual_type == GGML_TYPE_Q8_0) {
+        const int64_t n_tasks = (w->ne[0] / 256) * w->ne[1];
+        const int w_block_bytes = (int) (ggml_type_size(w->type) * 256 / ggml_blck_size(w->type));
+        fn(w->data, static_cast<const float *>(u->data), residual->data, code, n_tasks, w_block_bytes, nullptr);
+        return;
+    }
     apply_update_blockwise(w, u, residual, residual_type, block_elems, stochastic, rng);
 }
 
