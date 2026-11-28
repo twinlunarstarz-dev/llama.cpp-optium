@@ -219,7 +219,50 @@ int main(int argc, char ** argv) {
     }
     printf("backward expanded: n_nodes=%d n_leafs=%d\n", gf->n_nodes, gf->n_leafs);
 
+    {
+        // phase A allocated the forward graph, which bound shared tensors (result_norm and friends) to
+        // CPU buffers. A gradient tensor created afterwards for the same tensor inherits that binding,
+        // which the scheduler then refuses for a CUDA-only op. Release those bindings before allocating.
+        size_t n_release = 0;
+        for (int j = 0; j < gf->n_nodes; ++j) {
+            ggml_tensor * t = gf->nodes[j];
+            if (t->buffer == nullptr) continue;
+            if (strncmp(t->name, "grad for ", 9) != 0) continue;
+            t->buffer = nullptr;
+            t->data   = nullptr;
+            ++n_release;
+        }
+        for (int j = 0; j < gf->n_leafs; ++j) {
+            ggml_tensor * t = gf->leafs[j];
+            if (t->buffer == nullptr) continue;
+            if (strncmp(t->name, "grad for ", 9) != 0) continue;
+            t->buffer = nullptr;
+            t->data   = nullptr;
+            ++n_release;
+        }
+        printf("released %zu stale gradient buffer bindings before allocation\n", n_release);
+    }
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
+    {
+        // Gradient accumulators land in memory the scheduler has just recycled from the forward pass,
+        // which is full of -INFINITY mask bytes and other dead values. ggml_opt zeroes them with
+        // ggml_graph_reset for exactly this reason; the driver owns the graph, so it must do the same.
+        size_t n_zeroed = 0;
+        std::vector<float> zeros;
+        for (int pass = 0; pass < 2; ++pass) {
+            const int n = pass == 0 ? gf->n_nodes : gf->n_leafs;
+            ggml_tensor ** list = pass == 0 ? gf->nodes : gf->leafs;
+            for (int j = 0; j < n; ++j) {
+                ggml_tensor * gt = ggml_graph_get_grad(gf, list[j]);
+                if (gt == nullptr || gt->data == nullptr || gt->type != GGML_TYPE_F32) continue;
+                const size_t ne = (size_t) ggml_nelements(gt);
+                zeros.assign(ne, 0.0f);
+                ggml_backend_tensor_set(gt, zeros.data(), 0, ne * sizeof(float));
+                ++n_zeroed;
+            }
+        }
+        printf("zeroed %zu gradient accumulators before the backward compute\n", n_zeroed);
+    }
     if (!loss_sum_only) ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
     {
         // dL/dloss = 1: ggml accumulates into this tensor and never initialises it

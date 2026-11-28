@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-quants.h"
 
 #include <cmath>
 #include <cstdio>
@@ -61,6 +62,19 @@ static ggml_tensor * build_test(ggml_context * ctx, int which, int * n_out) {
         *n_out = NE;
         return ggml_sum(ctx, ggml_mul(ctx, y, g));
     }
+    if (which == 5) {
+        const int K = 2560, M = 7168, T = 256;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, K, M);
+        ggml_set_param(w);
+        g_param = w;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_set_name(x, "act");
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, T);
+        ggml_set_name(g, "mul");
+        *n_out = K;
+        return ggml_sum(ctx, ggml_mul(ctx, y, g));
+    }
     const int N = 64, H = 32, D = 128;
     ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, N, 1);
     ggml_set_param(x);
@@ -106,11 +120,12 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
 
     std::vector<float> gv(np, 0.5f);
     std::vector<float> ones((size_t) ggml_nelements(dL), 1.0f);
-    ggml_backend_tensor_set(param, pv.data(), 0, np * sizeof(float));
+    if (param->type == GGML_TYPE_F32) ggml_backend_tensor_set(param, pv.data(), 0, np * sizeof(float));
 
     if (ggml_tensor * m = ggml_get_tensor(ctx, "mul")) {
-        std::vector<float> mv(np, 0.5f);
-        ggml_backend_tensor_set(m, mv.data(), 0, np * sizeof(float));
+        const size_t nm = (size_t) ggml_nelements(m);
+        std::vector<float> mv(nm, 0.5f);
+        ggml_backend_tensor_set(m, mv.data(), 0, nm * sizeof(float));
     }
     if (which == 1) {
         if (ggml_tensor * m = ggml_get_tensor(ctx, "mask")) {
@@ -119,6 +134,19 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
             for (int r = 0; r < N; ++r) for (int c = 0; c < N; ++c)
                 if (c > r) mv[(size_t) r * N + c] = -1e30f;
             ggml_backend_tensor_set(m, mv.data(), 0, mv.size() * sizeof(float));
+        }
+    }
+    if (which == 5) {
+        const int K = 2560, M = 7168, T = 256;
+        std::vector<float> wf((size_t) K * M);
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = 0.05f * std::sin(0.001f * (float) i);
+        std::vector<char> wq(ggml_row_size(GGML_TYPE_Q5_K, K) * M);
+        ggml_quantize_chunk(GGML_TYPE_Q5_K, wf.data(), wq.data(), 0, M, K, nullptr);
+        ggml_backend_tensor_set(param, wq.data(), 0, wq.size());
+        if (ggml_tensor * act = ggml_get_tensor(ctx, "act")) {
+            std::vector<float> xf((size_t) K * T);
+            for (size_t i = 0; i < xf.size(); ++i) xf[i] = 0.5f * std::cos(0.01f * (float) i);
+            ggml_backend_tensor_set(act, xf.data(), 0, xf.size() * sizeof(float));
         }
     }
     if (which == 2) {
@@ -144,8 +172,8 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ggml_backend_load_all();
-    const char * names[5] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back" };
-    for (int which = 0; which < 5; ++which) {
+    const char * names[6] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back", "q5K_matmul" };
+    for (int which = 0; which < 6; ++which) {
         std::vector<float> xc, cpu, cuda;
         bool okc = run_case(which, cpu, "CPU", &xc);
         bool okg = run_case(which, cuda, "CUDA0", &xc);
