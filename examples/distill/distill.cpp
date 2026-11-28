@@ -109,6 +109,29 @@ int main(int argc, char ** argv) {
     struct ggml_cgraph * gf_fwd = ggml_new_graph_custom(copt, 65536, /*grads =*/ false);
     ggml_build_forward_expand(gf_fwd, logits_c);
     if (!ctx->opt_alloc_and_compute(gf_fwd)) { printf("forward compute failed\n"); return 2; }
+    {
+        // forward-pass integrity, in true graph order: a non-finite intermediate here would explain a
+        // NaN gradient without any operator being wrong on its own.
+        size_t n_bad = 0, n_checked = 0;
+        for (int j = 0; j < gf_fwd->n_nodes; ++j) {
+            ggml_tensor * t = gf_fwd->nodes[j];
+            if (t->type != GGML_TYPE_F32 || t->data == nullptr) continue;
+            const size_t ne = (size_t) ggml_nelements(t);
+            const size_t ns = ne < 512 ? ne : 512;
+            if (ns == 0) continue;
+            std::vector<float> v(ns);
+            ggml_backend_tensor_get(t, v.data(), 0, ns * sizeof(float));
+            ++n_checked;
+            size_t nf = 0;
+            for (size_t i = 0; i < ns; ++i) if (!std::isfinite(v[i])) ++nf;
+            if (nf) {
+                ++n_bad;
+                if (n_bad <= 6) printf("FWDNONFINITE j=%d op=%s name='%s' ne=%lld sample_nonfinite=%zu of %zu first=%g\n",
+                                       j, ggml_op_name(t->op), t->name, (long long) ne, nf, ns, v[0]);
+            }
+        }
+        printf("forward integrity: checked=%zu nonfinite_nodes=%zu\n", n_checked, n_bad);
+    }
 
     const int64_t n_row = seq;                     // one distribution per token
     printf("logits: type=%s ne=[%lld,%lld] nbytes=%zu expected=%zu\n", ggml_type_name(logits_c->type),
@@ -243,6 +266,7 @@ int main(int argc, char ** argv) {
         }
         printf("released %zu stale gradient buffer bindings before allocation\n", n_release);
     }
+    std::vector<ggml_tensor *> saved_order(gf->nodes, gf->nodes + gf->n_nodes);
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
     {
         // Gradient accumulators land in memory the scheduler has just recycled from the forward pass,
@@ -254,8 +278,9 @@ int main(int argc, char ** argv) {
             const int n = pass == 0 ? gf->n_nodes : gf->n_leafs;
             ggml_tensor ** list = pass == 0 ? gf->nodes : gf->leafs;
             for (int j = 0; j < n; ++j) {
-                ggml_tensor * gt = ggml_graph_get_grad(gf, list[j]);
+                ggml_tensor * gt = list[j];
                 if (gt == nullptr || gt->data == nullptr || gt->type != GGML_TYPE_F32) continue;
+                if (strncmp(gt->name, "grad for ", 9) != 0) continue;
                 const size_t ne = (size_t) ggml_nelements(gt);
                 zeros.assign(ne, 0.0f);
                 ggml_backend_tensor_set(gt, zeros.data(), 0, ne * sizeof(float));
@@ -425,6 +450,41 @@ int main(int argc, char ** argv) {
             }
         }
         printf("soft_max nodes=%zu mask rows tested=%zu fully_masked=%zu\n", n_soft, n_rows_tested, n_all_masked);
+    }
+    {
+        // first non-finite gradient in the graph's own topological order (captured before the
+        // scheduler reordered anything), plus the finiteness of its inputs
+        size_t n_seen = 0, n_hit = 0;
+        for (auto * t : saved_order) {
+            const bool is_grad = strncmp(t->name, "grad for ", 9) == 0;
+            if (!is_grad || t->type != GGML_TYPE_F32 || t->data == nullptr) continue;
+            ++n_seen;
+            const size_t ne = (size_t) ggml_nelements(t);
+            const size_t ns = ne < 512 ? ne : 512;
+            std::vector<float> v(ns);
+            ggml_backend_tensor_get(t, v.data(), 0, ns * sizeof(float));
+            size_t nf = 0;
+            for (size_t i = 0; i < ns; ++i) if (!std::isfinite(v[i])) ++nf;
+            if (!nf) continue;
+            ++n_hit;
+            if (n_hit > 4) continue;
+            printf("GRADNAN op=%-14s name='%s' ne=%lld nonfinite=%zu of %zu\n",
+                   ggml_op_name(t->op), t->name, (long long) ne, nf, ns);
+            for (int s = 0; s < GGML_MAX_SRC && t->src[s] != nullptr; ++s) {
+                ggml_tensor * sr = t->src[s];
+                size_t sfn = 0, sm = 0;
+                if (sr->type == GGML_TYPE_F32 && sr->data) {
+                    const size_t sn = (size_t) std::min<long long>(ggml_nelements(sr), 512);
+                    std::vector<float> sv(sn);
+                    ggml_backend_tensor_get(sr, sv.data(), 0, sn * sizeof(float));
+                    sm = sn;
+                    for (size_t i = 0; i < sn; ++i) if (!std::isfinite(sv[i])) ++sfn;
+                }
+                printf("GRADNAN   src%d op=%-12s name='%s' nonfinite=%zu of %zu\n",
+                       s, ggml_op_name(sr->op), sr->name, sfn, sm);
+            }
+        }
+        printf("gradient integrity: scanned=%zu first_nan_nodes=%zu\n", n_seen, n_hit);
     }
     {
         // attribute the NaNs: which tensors, how many entries, and where in each tensor
