@@ -4647,6 +4647,10 @@ void llama_context::opt_collect_trainable(std::vector<struct ggml_tensor *> & ou
     arch->collect_trainable(out);
 }
 
+void llama_context::opt_sync() {
+    ggml_backend_sched_synchronize(sched.get());
+}
+
 bool llama_context::opt_alloc(struct ggml_cgraph * gf) {
     ggml_backend_sched_reset(sched.get());
     if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {

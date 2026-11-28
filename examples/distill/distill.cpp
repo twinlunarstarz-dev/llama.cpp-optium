@@ -39,6 +39,7 @@ int main(int argc, char ** argv) {
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    mp.load_mode    = LLAMA_LOAD_MODE_NONE;   // the payload is updated in place: mmap weights are not writable
     struct llama_model * model = llama_model_load_from_file(model_path, mp);
     if (!model) { printf("model load failed\n"); return 2; }
     const struct llama_vocab * vocab = llama_model_get_vocab(model);
@@ -152,26 +153,13 @@ int main(int argc, char ** argv) {
     struct ggml_cgraph * gf = ggml_new_graph_custom(copt, 65536, /*grads =*/ true);
     ggml_build_forward_expand(gf, loss);
 
-    std::vector<struct ggml_tensor *> grad_accs(ggml_graph_size(gf), nullptr);
-    size_t grad_bytes = 0;
-    for (int i = 0; i < gf->n_nodes; ++i) {
-        ggml_tensor * node = gf->nodes[i];
-        if ((node->flags & GGML_TENSOR_FLAG_PARAM) == 0) continue;
-        for (ggml_tensor * t : segs) {
-            if (t != node) continue;
-            struct ggml_tensor * g = ggml_new_tensor_4d(copt, GGML_TYPE_F32, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
-            ggml_set_name(g, "grad");
-            grad_accs[i] = g;
-            grad_bytes += ggml_nbytes(g);
-        }
-    }
-    printf("grad accumulators: %zu MiB\n", grad_bytes >> 20);
-
-    ggml_build_backward_expand(copt, gf, grad_accs.data());
+    ggml_build_backward_expand(copt, gf, nullptr);
+    printf("backward expanded: n_nodes=%d n_leafs=%d\n", gf->n_nodes, gf->n_leafs);
 
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
     ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
     if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); return 2; }
+    ctx->opt_sync();   // the grads are read on the host right after the device finishes
 
     float loss_check = NAN;
     ggml_backend_tensor_get(loss, &loss_check, 0, sizeof(float));
@@ -186,6 +174,26 @@ int main(int argc, char ** argv) {
     printf("ops: gpu=%d cpu=%d\n", n_gpu, n_cpu);
     if (audit && n_cpu != 0) { printf("audit refused: %d CPU-assigned nodes\n", n_cpu); return 3; }
 
+    {
+        std::vector<ggml_tensor *> all;
+        ctx->opt_collect_trainable(all);
+        int checked = 0;
+        for (size_t idx : { (size_t) 0, (size_t) 1, (size_t) 100, (size_t) 145, (size_t) 400, (size_t) 506 }) {
+            if (idx >= all.size()) continue;
+            ggml_tensor * t = all[idx];
+            ggml_tensor * gg = ggml_graph_get_grad(gf, t);
+            if (!gg) { fprintf(stderr, "  GRAD %s: none\n", t->name); continue; }
+            const int64_t n = ggml_nelements(gg);
+            std::vector<float> buf((size_t) std::min<int64_t>(n, 4096));
+            ggml_backend_tensor_get(gg, buf.data(), 0, buf.size() * sizeof(float));
+            double s = 0.0;
+            for (float v : buf) s += fabs((double) v);
+            fprintf(stderr, "  GRAD idx=%zu %s nelem=%lld sampled_abs_sum=%.6e\n", idx, t->name, (long long) n, s);
+            ++checked;
+        }
+        printf("grads: sampled=%d\n", checked);
+    }
+
     // ---- update the quantized payload in place, no F32 master ----
     struct ggml_init_params hip = { 1024ull * 1024 * 1024, nullptr, /*no_alloc =*/ false };
     struct ggml_context * chost = ggml_init(hip);
@@ -195,13 +203,16 @@ int main(int argc, char ** argv) {
 
     for (size_t k = 0; k < segs.size(); ++k) {
         ggml_tensor * w = segs[k];
-        ggml_tensor * g = nullptr;
-        for (int i = 0; i < gf->n_nodes; ++i) if (grad_accs[i] && gf->nodes[i] == w) { g = grad_accs[i]; break; }
-        if (!g) continue;
+        ggml_tensor * g = ggml_graph_get_grad(gf, w);
+        if (!g) { fprintf(stderr, "no grad for %s\n", w->name); continue; }
 
         const size_t nb = ggml_nbytes(w);
+        fprintf(stderr, "UPD k=%zu w=%s type=%s nb=%zu data=%p buf=%p grad=%p grad_data=%p\n",
+                k, w->name, ggml_type_name(w->type), nb, (void *) w->data, (void *) w->buffer,
+                (void *) g, (void *) g->data);
         std::vector<uint8_t> payload(nb);
         ggml_backend_tensor_get(w, payload.data(), 0, nb);
+        fprintf(stderr, "  M1 read w ok\n");
 
         struct ggml_tensor * wh = ggml_new_tensor_4d(chost, w->type, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
         if (ggml_nbytes(wh) != nb) {
@@ -211,11 +222,21 @@ int main(int argc, char ** argv) {
         }
         if (wh->data == nullptr) { printf("skip %s: no host memory\n", w->name); ggml_free(chost); chost = ggml_init(hip); continue; }
         memcpy(wh->data, payload.data(), nb);
+        fprintf(stderr, "  M2 host copy ok\n");
 
         const int64_t nelem = ggml_nelements(w);
         struct ggml_tensor * u = ggml_new_tensor_1d(chost, GGML_TYPE_F32, nelem);
         std::vector<float> gh((size_t) nelem);
         ggml_backend_tensor_get(g, gh.data(), 0, sizeof(float) * (size_t) nelem);
+        fprintf(stderr, "  M3 read grad ok nelem=%lld u_data=%p res=%p\n", (long long) nelem, (void *) u->data, (void *) nullptr);
+        double gsum = 0.0;
+        for (int64_t i = 0; i < nelem; ++i) gsum += fabs((double) gh[(size_t) i]);
+        if (k < 5) {
+            int in_nodes = 0, in_leafs = 0;
+            for (int j = 0; j < gf->n_nodes; ++j) if (gf->nodes[j] == w) { in_nodes = 1; break; }
+            for (int j = 0; j < gf->n_leafs; ++j) if (gf->leafs[j] == w) { in_leafs = 1; break; }
+            fprintf(stderr, "  grad_abs_sum k=%zu = %.6e in_nodes=%d in_leafs=%d\n", k, gsum, in_nodes, in_leafs);
+        }
         float * up = (float *) u->data;
         for (int64_t i = 0; i < nelem; ++i) {
             up[i] = lr * gh[(size_t) i];
@@ -228,7 +249,9 @@ int main(int argc, char ** argv) {
             printf("update refused for %s (type %s)\n", w->name, ggml_type_name(w->type));
             return 2;
         }
+        fprintf(stderr, "  M4 update ok\n");
         ggml_backend_tensor_set(w, wh->data, 0, nb);
+        fprintf(stderr, "  M5 write back ok\n");
 
         const uint8_t * a = payload.data();
         const uint8_t * b = (const uint8_t *) wh->data;

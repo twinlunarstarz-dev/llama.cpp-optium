@@ -209,6 +209,7 @@ struct llama_context {
     bool opt_prepare_training();                                        // FA off, training graph, reserve
     bool opt_build_graph(const llama_batch & batch, struct ggml_tensor ** out_tokens, struct ggml_tensor ** out_logits);
     bool opt_alloc(struct ggml_cgraph * gf);
+    void opt_sync();
     bool opt_alloc_and_compute(struct ggml_cgraph * gf);
     void opt_collect_trainable(std::vector<struct ggml_tensor *> & out) const;
 
