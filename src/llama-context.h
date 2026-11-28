@@ -461,14 +461,6 @@ private:
     // state the driver-owned training path keeps between the build and the compute
     std::unique_ptr<llama_batch_allocr>        balloc_train;
     std::unique_ptr<llama_memory_context_i>    mctx_train;
-    // the ubatch the training graph was actually built from: opt_alloc() sets inputs from this and
-    // nothing else, so it can never copy from a batch the context was never handed
-    llama_ubatch                               opt_ubatch;
-    bool                                       opt_ubatch_set = false;
-    // the graph result that owns gf_train: set_inputs() must target this and not whichever arena
-    // get_gf_res_prev() happens to return at allocation time, whose tensors may belong to a
-    // previous graph whose storage the scheduler has already released
-    llm_graph_result *                         opt_res = nullptr;
     struct ggml_cgraph * gf_train = nullptr;
     llm_graph_result_ptr gf_res_reserve;
 
