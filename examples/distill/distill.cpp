@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
+#include <string>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -276,6 +278,22 @@ int main(int argc, char ** argv) {
     }
     ggml_build_backward_expand(copt, gf, grad_accs.data());
     printf("grad_accs: %zu explicit accumulators\n", n_accs);
+    // ggml_graph_dup(force_grads) replaces every parameter leaf with a new tensor object, and
+    // ggml_graph_get_grad looks gradients up by the hash of the object it is given. Consuming the original
+    // segs therefore reads 169 accumulators that no node ever wrote. Remap onto the duplicated nodes by
+    // name, which is also what makes the update apply to the parameters the backward actually used.
+    {
+        std::unordered_map<std::string, ggml_tensor *> by_name;
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            if (gf->nodes[i]->flags & GGML_TENSOR_FLAG_PARAM) by_name[gf->nodes[i]->name] = gf->nodes[i];
+        }
+        size_t remapped = 0;
+        for (auto & w : segs) {
+            auto it = by_name.find(w->name);
+            if (it != by_name.end()) { w = it->second; ++remapped; }
+        }
+        printf("segs remapped to duplicated param nodes: %zu of %zu\n", remapped, segs.size());
+    }
     for (size_t k = 0; k < 3 && k < segs.size(); ++k) {
         int idx = -1;
         for (int i = 0; i < gf->n_nodes; ++i) if (gf->nodes[i] == segs[k]) { idx = i; break; }
@@ -385,9 +403,11 @@ int main(int argc, char ** argv) {
             if (a0->buffer != nullptr) ++n_hasbuf;
             if (a0->type != GGML_TYPE_F32) continue;
             ggml_backend_buffer_t bb = ggml_backend_buft_alloc_buffer(bt_acc, ggml_nbytes(a0));
-            if (bb == nullptr) continue;
-            a0->buffer = bb;
-            a0->data   = ggml_backend_buffer_get_base(bb);
+            if (bb != nullptr) {
+                a0->buffer = bb;
+                a0->data   = ggml_backend_buffer_get_base(bb);
+            }
+            ggml_set_output(a0);
             ++n_own;
         }
         printf("accumulators given private buffers: %zu (grad adds=%zu, not-leaf=%zu, already-buffered=%zu)\n",
@@ -443,7 +463,7 @@ int main(int argc, char ** argv) {
             std::vector<float> back((size_t) ggml_nelements(a0));
             ggml_backend_tensor_get(a0, back.data(), 0, back.size() * sizeof(float));
             for (float x : back) if (!std::isfinite(x)) ++back_nf;
-            if (n_acc_src0 < 2) {
+            if (n_acc_src0 < 2 || strstr(nd->name, "blk.16.residual_alpha")) {
                 printf("ZEROBACK j=%d a0='%s' data=%p buft_host=%d nonfinite_after_zero=%zu of %zu\n",
                        j, a0->name, (void *) a0->data,
                        a0->buffer ? (int) ggml_backend_buft_is_host(ggml_backend_buffer_get_type(a0->buffer)) : -1,
