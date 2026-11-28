@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <unordered_set>
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -54,6 +55,8 @@ int main(int argc, char ** argv) {
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx     = seq;
+    cp.n_ubatch  = seq;
+    cp.n_batch   = seq;
     cp.n_batch   = seq;
     cp.n_ubatch  = seq;      // training gradients require the full batch in one ubatch
     cp.n_threads = 8;
@@ -222,24 +225,56 @@ int main(int argc, char ** argv) {
     ggml_build_forward_expand(gf, loss);
 
     const int n_nodes_fwd = gf->n_nodes;
-    ggml_build_backward_expand(copt, gf, nullptr);
+    // canonical mechanism, matching ggml_opt_build: give every parameter (and the loss) an explicit
+    // F32 accumulator indexed by node, then let the backward write into those exact tensors. Passing
+    // nullptr lets ggml invent its own; the two paths differ in which tensor the gradient lands in.
+    std::vector<struct ggml_tensor *> grad_accs(gf->n_nodes, nullptr);
+    size_t n_accs = 0;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        struct ggml_tensor * node = gf->nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_PARAM) || (node->flags & GGML_TENSOR_FLAG_LOSS)) {
+            grad_accs[i] = ggml_new_tensor_4d(copt, GGML_TYPE_F32, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
+            ++n_accs;
+        }
+    }
+    ggml_build_backward_expand(copt, gf, grad_accs.data());
+    printf("grad_accs: %zu explicit accumulators\n", n_accs);
+
+    // Nothing in this graph consumes a gradient: the optimiser step runs on the host, after compute.
+    // The allocator therefore sees every accumulator as dead on write and is free to hand its slot to a
+    // later backward node, which is why the gradients read back as garbage. Marking them as graph
+    // outputs makes them live to the end of the graph.
+    size_t n_grad_pinned = 0;
+    for (size_t i = 0; i < grad_accs.size(); ++i) {
+        if (grad_accs[i] == nullptr) continue;
+        ggml_set_output(grad_accs[i]);
+        ++n_grad_pinned;
+    }
+    printf("grad liveness: pinned %zu accumulators as graph outputs\n", n_grad_pinned);
 
     // Anti-aliasing: a forward tensor produced in place has its buffer reusable after its last
     // forward use, but the VJP that reads it runs later, so the allocator can hand the backward a
     // clobbered buffer. Pin every in-place forward result that a backward node consumes.
     {
+        // ggml-org/ggml#1501: in long backward graphs the scheduler returns a slot to the pool while
+        // a downstream gradient still reads it, so deeper gradients come out wrong. Pinning every node
+        // of the backward graph disables slot reuse and is the documented diagnostic for the defect.
         size_t n_pinned = 0;
+        std::unordered_set<ggml_tensor *> fwd_region;
+        for (int j = 0; j < n_nodes_fwd; ++j) fwd_region.insert(gf->nodes[j]);
+        std::unordered_set<ggml_tensor *> pinned;
         for (int j = n_nodes_fwd; j < gf->n_nodes; ++j) {
             ggml_tensor * node = gf->nodes[j];
             for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr; ++s) {
                 ggml_tensor * src = node->src[s];
-                if (src->view_src == nullptr) continue;
+                if (fwd_region.find(src) == fwd_region.end()) continue;
                 if (src->flags & GGML_TENSOR_FLAG_OUTPUT) continue;
+                if (!pinned.insert(src).second) continue;
                 ggml_set_output(src);
                 ++n_pinned;
             }
         }
-        printf("anti-aliasing: pinned %zu in-place forward tensors consumed by the backward\n", n_pinned);
+        printf("anti-aliasing: pinned %zu forward tensors read by the backward (views or not)\n", n_pinned);
     }
     printf("backward expanded: n_nodes=%d n_leafs=%d\n", gf->n_nodes, gf->n_leafs);
 
@@ -280,7 +315,10 @@ int main(int argc, char ** argv) {
             for (int j = 0; j < n; ++j) {
                 ggml_tensor * gt = list[j];
                 if (gt == nullptr || gt->data == nullptr || gt->type != GGML_TYPE_F32) continue;
-                if (strncmp(gt->name, "grad for ", 9) != 0) continue;
+                const bool is_grad = strncmp(gt->name, "grad for ", 9) == 0;
+                const bool is_grad_view = gt->view_src != nullptr &&
+                                          strncmp(gt->view_src->name, "grad for ", 9) == 0;
+                if (!is_grad && !is_grad_view) continue;
                 const size_t ne = (size_t) ggml_nelements(gt);
                 zeros.assign(ne, 0.0f);
                 ggml_backend_tensor_set(gt, zeros.data(), 0, ne * sizeof(float));
@@ -288,6 +326,20 @@ int main(int argc, char ** argv) {
             }
         }
         printf("zeroed %zu gradient accumulators before the backward compute\n", n_zeroed);
+        {
+            size_t n_nf = 0, n_null = 0;
+            for (auto * w : segs) {
+                ggml_tensor * g = ggml_graph_get_grad(gf, w);
+                if (g == nullptr || g->data == nullptr) { ++n_null; continue; }
+                const size_t ne = (size_t) ggml_nelements(g);
+                std::vector<float> v(ne);
+                ggml_backend_tensor_get(g, v.data(), 0, ne * sizeof(float));
+                size_t nf = 0;
+                for (size_t i = 0; i < ne; ++i) if (!std::isfinite(v[i])) ++nf;
+                if (nf) { ++n_nf; if (n_nf <= 3) printf("PREZERO still non-finite: %s nf=%zu of %zu name='%s'\n", w->name, nf, ne, g->name); }
+            }
+            printf("PREZERO accumulators: checked=%zu still_nonfinite=%zu null=%zu\n", segs.size(), n_nf, n_null);
+        }
     }
     if (!loss_sum_only) ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
     {
@@ -519,6 +571,92 @@ int main(int argc, char ** argv) {
         printf("grad-writer scan done, printed=%zu\n", n_w);
     }
     {
+        // who writes the first NaN weight-gradients, and are its inputs clean?
+        int shown = 0;
+        for (auto * w : segs) {
+            ggml_tensor * g = ggml_graph_get_grad(gf, w);
+            if (!g || !g->data || g->type != GGML_TYPE_F32) continue;
+            const size_t ne = (size_t) ggml_nelements(g);
+            const size_t ns = ne < 256 ? ne : 256;
+            std::vector<float> v(ns);
+            ggml_backend_tensor_get(g, v.data(), 0, ns * sizeof(float));
+            size_t nf = 0;
+            for (size_t i = 0; i < ns; ++i) if (!std::isfinite(v[i])) ++nf;
+            if (!nf || shown >= 2) continue;
+            ++shown;
+            printf("WGRAD %s nonfinite=%zu of %zu (ne=%lld)\n", w->name, nf, ns, (long long) ne);
+            {
+                // follow the contribution chain: writer of the "(copy)" tensor, then its own sources
+                const char * tgt = "grad for node_5166";
+                for (int j = 0; j < gf->n_nodes; ++j) {
+                    ggml_tensor * nd = gf->nodes[j];
+                    if (!nd->name || strcmp(nd->name, tgt) != 0) continue;
+                    printf("WCHAIN j=%d op=%s name='%s'\n", j, ggml_op_name(nd->op), nd->name);
+                    {
+                        ggml_tensor * s5166 = nullptr;
+                        for (int q = 0; q < gf->n_nodes; ++q) {
+                            if (gf->nodes[q]->name && strcmp(gf->nodes[q]->name, "node_5166") == 0) { s5166 = gf->nodes[q]; break; }
+                        }
+                        if (!s5166) for (int q = 0; q < gf->n_leafs; ++q) {
+                            if (gf->leafs[q]->name && strcmp(gf->leafs[q]->name, "node_5166") == 0) { s5166 = gf->leafs[q]; break; }
+                        }
+                        if (s5166) {
+                            printf("WCHAIN node_5166 creator op=%s type=%s view_src='%s'\n",
+                                   ggml_op_name(s5166->op), ggml_type_name(s5166->type),
+                                   s5166->view_src ? s5166->view_src->name : "-");
+                            for (int s = 0; s < GGML_MAX_SRC && s5166->src[s]; ++s) {
+                                ggml_tensor * sr = s5166->src[s];
+                                size_t sfn = 0, sm = 0;
+                                if (sr->type == GGML_TYPE_F32 && sr->data) {
+                                    sm = (size_t) std::min<int64_t>(ggml_nelements(sr), 4096);
+                                    std::vector<float> sv(sm);
+                                    ggml_backend_tensor_get(sr, sv.data(), 0, sm * sizeof(float));
+                                    for (size_t i = 0; i < sm; ++i) if (!std::isfinite(sv[i])) ++sfn;
+                                }
+                                printf("WCHAIN   n5166.src%d op=%-12s name='%s' nonfinite=%zu of %zu\n",
+                                       s, ggml_op_name(sr->op), sr->name, sfn, sm);
+                            }
+                        }
+                    }
+                    for (int s = 0; s < GGML_MAX_SRC && nd->src[s]; ++s) {
+                        ggml_tensor * sr = nd->src[s];
+                        size_t sfn = 0, sm = 0;
+                        if (sr->type == GGML_TYPE_F32 && sr->data) {
+                            sm = (size_t) std::min<int64_t>(ggml_nelements(sr), 4096);
+                            std::vector<float> sv(sm);
+                            ggml_backend_tensor_get(sr, sv.data(), 0, sm * sizeof(float));
+                            for (size_t i = 0; i < sm; ++i) if (!std::isfinite(sv[i])) ++sfn;
+                        }
+                        printf("WCHAIN   src%d op=%-12s name='%s' nonfinite=%zu of %zu first=%s\n",
+                               s, ggml_op_name(sr->op), sr->name, sfn, sm,
+                               sr->src[0] ? sr->src[0]->name : "-");
+                    }
+                    break;
+                }
+            }
+            int nw = 0;
+            for (int j = 0; j < gf->n_nodes; ++j) {
+                ggml_tensor * nd = gf->nodes[j];
+                const bool writes = nd == g || (nd->view_src == g && nd->op != GGML_OP_VIEW);
+                if (!writes) continue;
+                if (++nw > 6) break;
+                printf("WGRAD  writer j=%d op=%s dst='%s'\n", j, ggml_op_name(nd->op), nd->name);
+                for (int s = 0; s < GGML_MAX_SRC && nd->src[s]; ++s) {
+                    ggml_tensor * sr = nd->src[s];
+                    size_t sfn = 0, sm = 0;
+                    if (sr->type == GGML_TYPE_F32 && sr->data) {
+                        sm = (size_t) std::min<int64_t>(ggml_nelements(sr), 4096);
+                        std::vector<float> sv(sm);
+                        ggml_backend_tensor_get(sr, sv.data(), 0, sm * sizeof(float));
+                        for (size_t i = 0; i < sm; ++i) if (!std::isfinite(sv[i])) ++sfn;
+                    }
+                    printf("WGRAD    src%d op=%-12s type=%-6s name='%s' nonfinite=%zu of %zu\n",
+                           s, ggml_op_name(sr->op), ggml_type_name(sr->type), sr->name, sfn, sm);
+                }
+            }
+        }
+    }
+    {
         // attribute the NaNs: which tensors, how many entries, and where in each tensor
         std::vector<std::pair<std::string, std::pair<size_t, size_t>>> hits;
         for (auto * w : segs) {
@@ -587,6 +725,9 @@ int main(int argc, char ** argv) {
         }
 
         struct ggml_tensor * res = ggml_new_tensor_1d(chost, GGML_TYPE_Q8_0, nelem);
+        // the error-feedback residual is part of the optimiser state: it starts at zero, never at whatever
+        // the host arena happened to contain
+        memset(res->data, 0, ggml_nbytes(res));
         if (!llama_train_quant::apply_update_blockwise(wh, u, res, GGML_TYPE_Q8_0, 256, true, &rng)) {
             printf("update refused for %s (type %s)\n", w->name, ggml_type_name(w->type));
             return 2;
