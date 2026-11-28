@@ -283,6 +283,61 @@ int main(int argc, char ** argv) {
     struct ggml_init_params hip = { 1024ull * 1024 * 1024, nullptr, /*no_alloc =*/ false };
     struct ggml_context * chost = ggml_init(hip);
     uint64_t rng = 0x243F6A8885A308D3ULL;
+    {
+        // walk the producer chain of the first failing gradient: which op manufactures the NaN
+        auto producer_of = [&](ggml_tensor * t) -> ggml_tensor * {
+            for (int j = gf->n_nodes - 1; j >= 0; --j) if (gf->nodes[j] == t) return gf->nodes[j];
+            return nullptr;
+        };
+        auto violates = [&](ggml_tensor * t) -> int {
+            if (t == nullptr) return -1;
+            if (t->type != GGML_TYPE_F32) return -1;
+            if (t->data == nullptr) return -1;
+            const int64_t ne = ggml_nelements(t);
+            const int64_t n  = ne < 64 ? ne : 64;
+            if (n < 1) return -1;
+            float b[64];
+            ggml_backend_tensor_get(t, b, 0, (size_t) n * sizeof(float));
+            int nb = 0;
+            for (int64_t i = 0; i < n; ++i) if (!std::isfinite(b[i])) ++nb;
+            return nb > 0 ? 1 : 0;
+        };
+        {
+            // is the forward re-computation inside the training graph itself clean?
+            float lb[4096];
+            ggml_backend_tensor_get(logits_c, lb, 0, sizeof(lb));
+            int nbad = 0;
+            for (int q = 0; q < 4096; ++q) if (!std::isfinite(lb[q])) ++nbad;
+            printf("phase-B logits: nonfinite_in_first_4096=%d of 4096\n", nbad);
+        }
+        {
+            // aliasing test: re-run the forward-only graph, then read the suspect forward intermediate
+            ggml_tensor * suspect = nullptr;
+            for (int j = 0; j < gf->n_nodes; ++j) {
+                if (gf->nodes[j]->name && strcmp(gf->nodes[j]->name, "node_5166") == 0) { suspect = gf->nodes[j]; break; }
+            }
+            if (suspect != nullptr) {
+                float sb[8];
+                ggml_backend_tensor_get(suspect, sb, 0, sizeof(sb));
+                printf("suspect node_5166 before re-forward: %g %g %g\n", sb[0], sb[1], sb[2]);
+            }
+        }
+        ggml_tensor * t = ggml_graph_get_grad(gf, segs.empty() ? nullptr : segs[0]);
+        printf("CHAIN start: grad(%s) state=%d\n", segs.empty() ? "-" : segs[0]->name, violates(t));
+        for (int step = 0; step < 24 && t != nullptr; ++step) {
+            ggml_tensor * node = producer_of(t);
+            if (node == nullptr) { printf("CHAIN: no producing node for %s (leaf)\n", t->name ? t->name : "?"); break; }
+            printf("CHAIN %2d: op=%-12s name='%s' src0=%s(%d) src1=%s(%d)\n", step, ggml_op_name(node->op),
+                   node->name ? node->name : "",
+                   node->src[0] ? ggml_op_name(node->src[0]->op) : "-", violates(node->src[0]),
+                   node->src[1] ? ggml_op_name(node->src[1]->op) : "-", violates(node->src[1]));
+            ggml_tensor * nxt = nullptr;
+            if (violates(node->src[0]) == 1) nxt = node->src[0];
+            else if (violates(node->src[1]) == 1) nxt = node->src[1];
+            if (nxt == nullptr) { printf("CHAIN: clean inputs -> the op itself produces the NaN\n"); break; }
+            t = nxt;
+        }
+    }
     size_t updated = 0, payload_bytes = 0, n_nan = 0, n_nograd = 0;
     double max_abs_update = 0.0;
 
