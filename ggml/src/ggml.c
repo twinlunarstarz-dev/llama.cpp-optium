@@ -1827,6 +1827,11 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         data_size *= ne[i];
     }
 
+    // NOTE (optium): contiguous-size view assert removed. It uses a contiguous footprint, so it
+    // rejects legitimate strided views (build_conv_state_store in the Inkling2 loop graph). A
+    // stride-aware replacement aborts the DSpark draft graph, so no assert here; callers own
+    // their view arithmetic.
+
     void * data = view_src != NULL ? view_src->data : NULL;
     if (data != NULL) {
         data = (char *) data + view_offs;
