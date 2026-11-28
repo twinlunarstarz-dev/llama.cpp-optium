@@ -485,6 +485,28 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         }
     }
 
+    // The accumulators above are created in ctx_static, but an earlier forward-only build may
+    // already have allocated buf_static over that context - in which case the fresh tensors have
+    // no storage and ggml_graph_reset() later trips GGML_ASSERT(tensor->data). ctx_static holds
+    // only optimizer temporaries (pred, labels, accumulators, momenta), none of which is read
+    // before the first compute, so reallocating here is safe and is the only place that fixes it
+    // for callers whose build_type_alloc is GRAD.
+    if (opt_ctx->buf_static) {
+        bool missing_storage = false;
+        for (const struct ggml_tensor * t : opt_ctx->grad_accs) {
+            if (t && t->data == nullptr) { missing_storage = true; break; }
+        }
+        for (size_t i = 0; !missing_storage && i < opt_ctx->grad_m.size(); ++i) {
+            if (opt_ctx->grad_m[i] && opt_ctx->grad_m[i]->data == nullptr) { missing_storage = true; }
+            if (opt_ctx->grad_v[i] && opt_ctx->grad_v[i]->data == nullptr) { missing_storage = true; }
+        }
+        if (missing_storage) {
+            ggml_backend_buffer_free(opt_ctx->buf_static);
+            opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
+                opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+        }
+    }
+
     // gb_grad == graph backward gradients, forward pass, then backward pass to calculate gradients.
     opt_ctx->gb_grad = ggml_graph_dup(opt_ctx->ctx_compute, opt_ctx->gf, /*force_grads =*/ true);
     ggml_build_backward_expand(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->grad_accs.data());
