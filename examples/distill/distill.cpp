@@ -442,6 +442,9 @@ int main(int argc, char ** argv) {
     // the residual_alpha accumulator's region, and it is what drives that accumulator fully non-finite. Give
     // every accumulator leaf a private buffer the arena cannot hand out, exactly as the grad_accs above are.
     {
+        // decide(a): the accumulator buffer type must follow the backend its accumulation nodes are assigned
+        // to. With --ngl 0 the graph is CPU-resident, so the accumulators are CPU-resident too, and every
+        // cross-backend copy disappears.
         ggml_backend_buffer_type_t bt_acc = nullptr;
         if (ggml_backend_dev_t dv = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
             bt_acc = ggml_backend_dev_buffer_type(dv);

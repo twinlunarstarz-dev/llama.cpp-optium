@@ -8,6 +8,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "../ggml/src/ggml-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
@@ -4621,6 +4622,13 @@ bool llama_context::opt_build_graph(const llama_batch & batch, struct ggml_tenso
     const auto & ubatch = mctx_train->get_ubatch();
     opt_ubatch     = ubatch;
     opt_ubatch_set = true;
+    // copy the arrays the shallow ubatch points at, so the inputs survive the next memory-context reset
+    opt_ubatch_tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+    opt_ubatch.token = opt_ubatch_tokens.data();
+    if (ubatch.embd && model.hparams.n_embd > 0) {
+        opt_ubatch_embd.assign(ubatch.embd, ubatch.embd + (size_t) ubatch.n_tokens * (size_t) model.hparams.n_embd);
+        opt_ubatch.embd = opt_ubatch_embd.data();
+    }
 
     // every token in the ubatch needs a logits row: the loss reads all of them
     n_outputs = ubatch.n_tokens;
@@ -4664,10 +4672,26 @@ bool llama_context::opt_alloc(struct ggml_cgraph * gf) {
         LLAMA_LOG_ERROR("%s: failed to allocate the training graph\n", __func__);
         return false;
     }
+    {
+        // the inputs set below must belong to the graph just allocated, or they point at storage that
+        // ggml_backend_sched_reset already freed
+        for (int j = 0; j < gf->n_nodes; ++j) {
+            if (strncmp(gf->nodes[j]->name, "inp_", 4) == 0) {
+                LLAMA_LOG_INFO("%s: node inp '%s' buffer=%p data=%p\n", __func__, gf->nodes[j]->name,
+                               (void *) gf->nodes[j]->buffer, (void *) gf->nodes[j]->data);
+            }
+        }
+        for (int j = 0; j < gf->n_leafs; ++j) {
+            if (strncmp(gf->leafs[j]->name, "inp_", 4) == 0) {
+                LLAMA_LOG_INFO("%s: leaf inp '%s' buffer=%p data=%p\n", __func__, gf->leafs[j]->name,
+                               (void *) gf->leafs[j]->buffer, (void *) gf->leafs[j]->data);
+            }
+        }
+    }
     if (opt_res && mctx_train) {
         // read the ubatch fresh: copying it keeps pointers into the memory context's allocator, which is
         // reused between graph builds, so the copy's token array is dangling by the time we get here
-        opt_res->set_inputs(&mctx_train->get_ubatch());
+        opt_res->set_inputs(opt_ubatch_set ? &opt_ubatch : &mctx_train->get_ubatch());
     } else {
         LLAMA_LOG_WARN("%s: opt_build_graph() was not called, no training inputs to set\n", __func__);
     }

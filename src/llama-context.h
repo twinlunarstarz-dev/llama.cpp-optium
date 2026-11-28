@@ -465,6 +465,11 @@ private:
     // nothing else, so it can never copy from a batch the context was never handed
     llama_ubatch                               opt_ubatch;
     bool                                       opt_ubatch_set = false;
+    // opt_ubatch is only a shallow copy: its token and embd arrays point into mctx_train's allocator, which
+    // is reset before opt_alloc() runs a second time, so set_inputs() would memcpy from freed memory. These
+    // own the arrays for as long as the context lives.
+    std::vector<llama_token>                   opt_ubatch_tokens;
+    std::vector<float>                         opt_ubatch_embd;
     // the graph result that owns gf_train: set_inputs() must target this and not whichever arena
     // get_gf_res_prev() happens to return at allocation time, whose tensors may belong to a
     // previous graph whose storage the scheduler has already released
