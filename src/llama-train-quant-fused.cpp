@@ -75,6 +75,125 @@ inline void dequantize_q8_block(const q8_block & b, float * y) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Frozen-scale requantization
+// ---------------------------------------------------------------------------
+//
+// Measured cost of the full quantizer on this box: the iterative scale search in
+// make_qkx2_quants makes one 3.7 G-element update pass cost 122 s (q5_K) / 97 s
+// (q6_K) on CPU. That is not a per-step operation, so a step updates the codes
+// against the block's existing scale and the scale itself is refreshed by
+// refresh_requantize() as amortised maintenance. Both paths keep the payload
+// quantized; neither materialises an FP32 tensor.
+
+struct __attribute__((packed)) k5_block {   // field order as ggml-common.h: d/dmin first
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];
+    uint8_t  qh[32];
+    uint8_t  qs[128];
+};
+struct __attribute__((packed)) k6_block {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t  scales[16];
+    uint16_t d;
+};
+static_assert(sizeof(k5_block) == 176, "q5_K block size");
+static_assert(sizeof(k6_block) == 210, "q6_K block size");
+
+// Byte-identical to ggml-quants.c: round-half-to-even through the float mantissa.
+inline int nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i;
+    std::memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+
+inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+    if (j < 4) {
+        *d = q[j] & 63;     *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4)   | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+inline float f16(uint16_t h) { return ggml_fp16_to_fp32(h); }
+
+// Re-choose the 5-bit codes of one 256-element block against its own d/dmin/scales.
+inline void requant_q5_K_frozen(const float * x, void * payload) {
+    k5_block * y = static_cast<k5_block *>(payload);
+    uint8_t L[256];
+
+    for (int j = 0; j < 8; ++j) {
+        uint8_t sc, m;
+        get_scale_min_k4(j, y->scales, &sc, &m);
+        const float d  = f16(y->d)    * sc;
+        const float dm = f16(y->dmin) * m;
+        if (d == 0.0f) {
+            std::memset(L + 32 * j, 0, 32);
+            continue;
+        }
+        for (int ii = 0; ii < 32; ++ii) {
+            int l = nearest_int((x[32 * j + ii] + dm) / d);
+            L[32 * j + ii] = (uint8_t) std::max(0, std::min(31, l));
+        }
+    }
+
+    uint8_t m1 = 1, m2 = 2;
+    uint8_t * qh = y->qh;
+    uint8_t * ql = y->qs;
+    std::memset(qh, 0, 32);
+    for (int n = 0; n < 256; n += 64) {
+        for (int j = 0; j < 32; ++j) {
+            int l1 = L[n + j];
+            if (l1 > 15) { l1 -= 16; qh[j] |= m1; }
+            int l2 = L[n + j + 32];
+            if (l2 > 15) { l2 -= 16; qh[j] |= m2; }
+            ql[j] = (uint8_t) (l1 | (l2 << 4));
+        }
+        m1 <<= 2; m2 <<= 2;
+        ql += 32;
+    }
+}
+
+// Re-choose the 6-bit codes of one 256-element block against its own d/scales.
+inline void requant_q6_K_frozen(const float * x, void * payload) {
+    k6_block * y = static_cast<k6_block *>(payload);
+    uint8_t L[256];
+
+    for (int j = 0; j < 16; ++j) {
+        const float d = f16(y->d) * y->scales[j];
+        if (d == 0.0f) {
+            std::memset(L + 16 * j, 32, 16);
+            continue;
+        }
+        for (int ii = 0; ii < 16; ++ii) {
+            int l = nearest_int(x[16 * j + ii] / d);
+            L[16 * j + ii] = (uint8_t) (std::max(-32, std::min(31, l)) + 32);
+        }
+    }
+
+    uint8_t * ql = y->ql;
+    uint8_t * qh = y->qh;
+    for (int j = 0; j < 256; j += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q1 = L[j + l +  0] & 0xF;
+            const uint8_t q2 = L[j + l + 32] & 0xF;
+            const uint8_t q3 = L[j + l + 64] & 0xF;
+            const uint8_t q4 = L[j + l + 96] & 0xF;
+            ql[l +  0] = (uint8_t) (q1 | (q3 << 4));
+            ql[l + 32] = (uint8_t) (q2 | (q4 << 4));
+            qh[l] = (uint8_t) ((L[j + l] >> 4) | ((L[j + l + 32] >> 4) << 2) |
+                               ((L[j + l + 64] >> 4) << 4) | ((L[j + l + 96] >> 4) << 6));
+        }
+        ql += 64;
+        qh += 32;
+    }
+}
+
 } // namespace
 
 bool apply_update_blockwise(
@@ -155,8 +274,19 @@ bool apply_update_blockwise(
                 pf[i] = wf[i] + rf[i] + u_row[off + i];
             }
 
-            // requantize the updated block straight into the payload
-            from_float(pf.data(), w_row + w_off, n);
+            // requantize the updated block straight into the payload, keeping the
+            // block's own scale (see the header note on frozen-scale requantization)
+            if (w->type == GGML_TYPE_Q5_K) {
+                for (int64_t b = 0; b < n; b += 256) {
+                    requant_q5_K_frozen(pf.data() + b, w_row + w_off + (b / 256) * sizeof(k5_block));
+                }
+            } else if (w->type == GGML_TYPE_Q6_K) {
+                for (int64_t b = 0; b < n; b += 256) {
+                    requant_q6_K_frozen(pf.data() + b, w_row + w_off + (b / 256) * sizeof(k6_block));
+                }
+            } else {
+                from_float(pf.data(), w_row + w_off, n);
+            }
             traits->to_float(w_row + w_off, nf.data(), n);
 
             // error feedback, block-scaled
@@ -171,6 +301,30 @@ bool apply_update_blockwise(
         }
     }
 
+    return true;
+}
+
+bool refresh_requantize(struct ggml_tensor * w) {
+    if (!w || !is_supported(w->type)) {
+        return false;
+    }
+    const int64_t n_per_row = w->ne[0];
+    const int64_t n_rows    = w->ne[1];
+    const auto * traits     = ggml_get_type_traits(w->type);
+    const auto * traits_cpu = ggml_get_type_traits_cpu(w->type);
+    const ggml_from_float_t from_float =
+        (traits_cpu && traits_cpu->from_float) ? traits_cpu->from_float : traits->from_float_ref;
+    if (!from_float || !traits->to_float) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(w->type, n_per_row);
+    std::vector<float> row(n_per_row);
+    char * data = static_cast<char *>(w->data);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        char * rp = data + r * row_bytes;
+        traits->to_float(rp, row.data(), n_per_row);
+        from_float(row.data(), rp, n_per_row);
+    }
     return true;
 }
 

@@ -216,6 +216,12 @@ bool apply_update_blockwise(
     bool stochastic,
     uint64_t * rng);
 
+// Periodic scale refresh: full-search requantization of the payload in place. The
+// per-step update keeps the block scale frozen for speed; this pass re-derives it so
+// scale drift stays bounded. Amortised maintenance, not a per-step cost.
+
+bool refresh_requantize(struct ggml_tensor * w);
+
 // CUDA twin; falls back to the CPU path when the type has no device kernel.
 void ggml_cuda_apply_update_blockwise(
     struct ggml_tensor * w,
