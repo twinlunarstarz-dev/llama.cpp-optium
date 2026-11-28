@@ -14,6 +14,19 @@ static ggml_backend_dev_t g_dev = nullptr;
 
 static ggml_tensor * g_param = nullptr;
 static ggml_tensor * build_test(ggml_context * ctx, int which, int * n_out) {
+    if (which == 8) {
+        // exactly what Dory's residual mix does to the scale: a [ne0] vector multiplied against a
+        // [ne0, n_tokens] activation, whose gradient is a row-reduction over the token axis.
+        const int NE = 2560, NR = 256;
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NE);
+        ggml_set_param(w);
+        g_param = w;
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NE, NR);
+        ggml_set_name(m, "mul");
+        ggml_tensor * y = ggml_mul(ctx, m, w);
+        *n_out = NE;
+        return ggml_sum(ctx, y);
+    }
     if (which == 7) {
         // Dory's norm: build_gdn_l2_norm emits an rms_norm followed by a scale of sqrt(ne0). This is the
         // one backward the fork's grad suite cannot validate (it aborts building the test graph).
@@ -222,8 +235,8 @@ static bool run_case(int which, std::vector<float> & out, const char * dev_name,
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ggml_backend_load_all();
-    const char * names[8] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back", "q5K_matmul", "q5K_dX", "rms_norm_scaled" };
-    for (int which = 0; which < 8; ++which) {
+    const char * names[9] = { "l2_norm", "soft_max", "rope", "bf16_cast", "repeat_back", "q5K_matmul", "q5K_dX", "rms_norm_scaled", "mul_bcast_grad" };
+    for (int which = 0; which < 9; ++which) {
         std::vector<float> xc, cpu, cuda;
         bool okc = run_case(which, cpu, "CPU", &xc);
         bool okg = run_case(which, cuda, "CUDA0", &xc);

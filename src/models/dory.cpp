@@ -34,6 +34,14 @@ void llama_model_dory::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_RECURRENT_LAYER_COUNT, n_recurrent);
     ml.get_key(LLM_KV_OUTPUT_LAYER_COUNT, n_output);
     ml.get_key(LLM_KV_NUM_LOOPS, n_loops);
+    // diagnostic ablation: NQP_LOOPS lets a probe run the same physical blocks for fewer traversals
+    if (const char * e = getenv("NQP_LOOPS")) {
+        const int v = atoi(e);
+        if (v > 0 && v <= (int) n_loops) {
+            fprintf(stderr, "dory: NQP_LOOPS=%d overriding num_loops=%u\n", v, n_loops);
+            n_loops = v;
+        }
+    }
     ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, recurrent_kv_cache_mode, false);
     if (recurrent_kv_cache_mode != "per_loop" && recurrent_kv_cache_mode != "last_loop") {
         throw std::runtime_error("Dory recurrent_kv_cache_mode must be per_loop or last_loop");
@@ -200,7 +208,12 @@ llama_model_dory::graph::graph(const llama_model_dory & model, const llm_graph_p
         }
         auto * a = norm(residual);
         auto * b = norm(cur);
-        auto * alpha = ggml_abs(ctx0, ggml_scale(ctx0, f32(s.alpha), model.alpha_init / model.init_std));
+        // NQP_SCALE_MODE=1 builds the mix scale without the abs, so the only differentiable-abs path in
+        // the model disappears. Used to bisect the NaN found in every learned-scale gradient.
+        auto * alpha = ggml_scale(ctx0, f32(s.alpha), model.alpha_init / model.init_std);
+        if (getenv("NQP_SCALE_MODE") == nullptr || atoi(getenv("NQP_SCALE_MODE")) == 0) {
+            alpha = ggml_abs(ctx0, alpha);
+        }
         cur = norm(ggml_add(ctx0, a, ggml_mul(ctx0, ggml_sub(ctx0, b, a), alpha)));
         if (il >= (int) model.n_input && il < recurrent_end && (il + 1 - model.n_input) % model.n_recurrent == 0) {
             cur = norm(cur);
