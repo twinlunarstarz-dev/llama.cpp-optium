@@ -357,6 +357,31 @@ int main(int argc, char ** argv) {
             t = nxt;
         }
     }
+    {
+        // does this graph actually contain a fully masked soft_max row?
+        size_t n_soft = 0, n_all_masked = 0, n_rows_tested = 0;
+        for (int j = 0; j < gf->n_nodes; ++j) {
+            ggml_tensor * sm = gf->nodes[j];
+            if (sm->op != GGML_OP_SOFT_MAX) continue;
+            ++n_soft;
+            ggml_tensor * mk = sm->src[1];
+            if (mk == nullptr || mk->type != GGML_TYPE_F32 || mk->data == nullptr) continue;
+            const int64_t n_kv = sm->ne[0];
+            const int64_t n_row = ggml_nelements(mk) / (n_kv > 0 ? n_kv : 1);
+            if (n_row < 1 || n_row > 4096) continue;
+            std::vector<float> mvb((size_t) ggml_nelements(mk));
+            ggml_backend_tensor_get(mk, mvb.data(), 0, mvb.size() * sizeof(float));
+            for (int64_t r = 0; r < n_row; ++r) {
+                bool all_masked = true;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    if (mvb[(size_t) (r * n_kv + c)] != -INFINITY) { all_masked = false; break; }
+                }
+                ++n_rows_tested;
+                if (all_masked) ++n_all_masked;
+            }
+        }
+        printf("soft_max nodes=%zu mask rows tested=%zu fully_masked=%zu\n", n_soft, n_rows_tested, n_all_masked);
+    }
     size_t updated = 0, payload_bytes = 0, n_nan = 0, n_nograd = 0;
     double max_abs_update = 0.0;
 
