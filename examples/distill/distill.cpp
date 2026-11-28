@@ -409,6 +409,16 @@ int main(int argc, char ** argv) {
             if (!a0 || a0->op != GGML_OP_NONE || a0->data == nullptr || a0->type != GGML_TYPE_F32) continue;
             std::vector<float> z((size_t) ggml_nelements(a0), 0.0f);
             ggml_backend_tensor_set(a0, z.data(), 0, z.size() * sizeof(float));
+            size_t back_nf = 0;
+            std::vector<float> back((size_t) ggml_nelements(a0));
+            ggml_backend_tensor_get(a0, back.data(), 0, back.size() * sizeof(float));
+            for (float x : back) if (!std::isfinite(x)) ++back_nf;
+            if (n_acc_src0 < 2) {
+                printf("ZEROBACK j=%d a0='%s' data=%p buft_host=%d nonfinite_after_zero=%zu of %zu\n",
+                       j, a0->name, (void *) a0->data,
+                       a0->buffer ? (int) ggml_backend_buft_is_host(ggml_backend_buffer_get_type(a0->buffer)) : -1,
+                       back_nf, back.size());
+            }
             ++n_acc_src0;
         }
         printf("zeroed %zu accumulator leaves and %zu grad-ADD src0 accumulators\n", n_leaf_zeroed, n_acc_src0);
@@ -460,7 +470,25 @@ int main(int argc, char ** argv) {
         std::vector<float> ones((size_t) ggml_nelements(dloss), 1.0f);
         ggml_backend_tensor_set(dloss, ones.data(), 0, ones.size() * sizeof(float));
     }
-    if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); return 2; }
+    // Compute ONLY the backward half. Running the forward pass in the same compute lets the scheduler's
+    // arena rewrite the accumulator storage after it has been zeroed, which is exactly what the
+    // address-containment scan measured: the accumulator is already non-finite before the first ADD while
+    // the contribution added into it is clean.
+    // Compute only the backward suffix of the SAME allocated graph. A separate graph cannot work: every
+    // opt_alloc() begins with ggml_backend_sched_reset(), which frees the forward tensors' buffers and the
+    // scheduler then cannot resolve a backend for them (GGML_ASSERT(src_backend_id != -1)). Shifting the node
+    // pointer keeps the allocation intact, so the zeroed accumulators survive to the accumulation.
+    {
+        ggml_tensor ** nodes_saved = gf->nodes;
+        const int     n_total     = gf->n_nodes;
+        gf->nodes   += n_nodes_fwd;
+        gf->n_nodes  = n_total - n_nodes_fwd;
+        printf("backward-only compute: %d of %d nodes (forward phase already ran)\n", gf->n_nodes, n_total);
+        const bool ok = ctx->graph_compute(gf, true) == GGML_STATUS_SUCCESS;
+        gf->nodes   = nodes_saved;
+        gf->n_nodes = n_total;
+        if (!ok) { printf("compute failed\n"); return 2; }
+    }
 
     // Which node wrote the poisoned accumulator? Pointer equality misses views, so look for any tensor
     // whose data lies inside the accumulator's byte range, then report its finiteness.
