@@ -52,6 +52,11 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         dst_f32.src[0] = &src0_f32;
 
         ggml_cuda_out_prod(ctx, &dst_f32);
+
+        // src0_f32_data is released when this scope ends, but the dequantise kernel and the cuBLAS
+        // call that consumes it are only enqueued: draining the stream first is what stops the pool
+        // handing the same bytes to the next node while this one is still reading them.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
     }
 
