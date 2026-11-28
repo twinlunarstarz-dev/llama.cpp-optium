@@ -23,6 +23,7 @@ int main(int argc, char ** argv) {
     int   ngl      = 99;
     float lr       = 1e-4f;
     bool  audit    = false;
+    bool  loss_sum_only = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -31,6 +32,7 @@ int main(int argc, char ** argv) {
         else if (a == "--seq" && i + 1 < argc) seq     = atoi(argv[++i]);
         else if (a == "--segment" && i + 1 < argc) segment = atoi(argv[++i]);
         else if (a == "--ngl" && i + 1 < argc) ngl     = atoi(argv[++i]);
+        else if (a == "--loss" && i + 1 < argc) loss_sum_only = std::string(argv[++i]) == "sum";
         else if (a == "--lr" && i + 1 < argc) lr       = (float) atof(argv[++i]);
         else if (a == "--audit-ops") audit = true;
     }
@@ -134,7 +136,9 @@ int main(int argc, char ** argv) {
     struct ggml_tensor * seed = ggml_new_tensor_4d(copt, GGML_TYPE_F32,
             logits_c->ne[0], logits_c->ne[1], logits_c->ne[2], logits_c->ne[3]);
     ggml_set_name(seed, "kd_seed");
-    struct ggml_tensor * loss = ggml_sum(copt, ggml_mul(copt, logits_c, seed));
+    struct ggml_tensor * loss = loss_sum_only
+        ? ggml_sum(copt, logits_c)
+        : ggml_sum(copt, ggml_mul(copt, logits_c, seed));
     ggml_set_name(loss, "loss");
     ggml_set_loss(loss);
 
@@ -157,7 +161,14 @@ int main(int argc, char ** argv) {
     printf("backward expanded: n_nodes=%d n_leafs=%d\n", gf->n_nodes, gf->n_leafs);
 
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
-    ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
+    if (!loss_sum_only) ggml_backend_tensor_set(seed, seedv.data(), 0, seedv.size() * sizeof(float));
+    {
+        // dL/dloss = 1: ggml accumulates into this tensor and never initialises it
+        ggml_tensor * dloss = ggml_graph_get_grad(gf, loss);
+        if (!dloss) { printf("no grad accumulator for the loss\n"); return 2; }
+        std::vector<float> ones((size_t) ggml_nelements(dloss), 1.0f);
+        ggml_backend_tensor_set(dloss, ones.data(), 0, ones.size() * sizeof(float));
+    }
     if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); return 2; }
     ctx->opt_sync();   // the grads are read on the host right after the device finishes
 
@@ -175,6 +186,19 @@ int main(int argc, char ** argv) {
     if (audit && n_cpu != 0) { printf("audit refused: %d CPU-assigned nodes\n", n_cpu); return 3; }
 
     {
+        {
+            ggml_tensor * gl = ggml_graph_get_grad(gf, logits_c);
+            if (!gl) printf("grad(logits) = none\n");
+            else {
+                std::vector<float> b(4096);
+                ggml_backend_tensor_get(gl, b.data(), 0, b.size() * sizeof(float));
+                double s = 0.0; for (float v : b) s += fabs((double) v);
+                printf("grad(logits) sum_first4k=%.6e nelem=%lld\n", s, (long long) ggml_nelements(gl));
+            }
+            int n_grads = 0;
+            for (int j = 0; j < gf->n_nodes; ++j) if (ggml_graph_get_grad(gf, gf->nodes[j])) ++n_grads;
+            printf("nodes with a grad entry: %d of %d\n", n_grads, gf->n_nodes);
+        }
         std::vector<ggml_tensor *> all;
         ctx->opt_collect_trainable(all);
         int checked = 0;
@@ -198,13 +222,13 @@ int main(int argc, char ** argv) {
     struct ggml_init_params hip = { 1024ull * 1024 * 1024, nullptr, /*no_alloc =*/ false };
     struct ggml_context * chost = ggml_init(hip);
     uint64_t rng = 0x243F6A8885A308D3ULL;
-    size_t updated = 0, payload_bytes = 0;
+    size_t updated = 0, payload_bytes = 0, n_nan = 0, n_nograd = 0;
     double max_abs_update = 0.0;
 
     for (size_t k = 0; k < segs.size(); ++k) {
         ggml_tensor * w = segs[k];
         ggml_tensor * g = ggml_graph_get_grad(gf, w);
-        if (!g) { fprintf(stderr, "no grad for %s\n", w->name); continue; }
+        if (!g) { ++n_nograd; if (k < 4) fprintf(stderr, "no grad for %s\n", w->name); continue; }
 
         const size_t nb = ggml_nbytes(w);
         fprintf(stderr, "UPD k=%zu w=%s type=%s nb=%zu data=%p buf=%p grad=%p grad_data=%p\n",
@@ -240,6 +264,7 @@ int main(int argc, char ** argv) {
         float * up = (float *) u->data;
         for (int64_t i = 0; i < nelem; ++i) {
             up[i] = lr * gh[(size_t) i];
+            if (!std::isfinite(up[i])) { if (n_nan < 5) fprintf(stderr, "NAN in %s (elem %lld) grad=%g\n", w->name, (long long) i, (double) gh[(size_t) i]); ++n_nan; }
             const double a = fabs((double) up[i]);
             if (a > max_abs_update) max_abs_update = a;
         }
@@ -264,8 +289,8 @@ int main(int argc, char ** argv) {
         chost = ggml_init(hip);
     }
 
-    printf("step: loss=%.6f updated_tensors=%zu/%zu payload=%.2f MiB max_abs_update=%.3e\n",
-           loss_val, updated, segs.size(), payload_bytes / 1048576.0, max_abs_update);
+    printf("step: loss=%.6f updated_tensors=%zu/%zu payload=%.2f MiB max_abs_update=%.3e nan=%zu nograd=%zu\n",
+           loss_val, updated, segs.size(), payload_bytes / 1048576.0, max_abs_update, n_nan, n_nograd);
     const bool ok = std::isfinite(loss_val) && updated > 0 && (!audit || n_cpu == 0);
 
     ggml_free(chost);
