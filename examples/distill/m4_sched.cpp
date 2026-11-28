@@ -66,6 +66,16 @@ int main(int argc, char ** argv) {
     ggml_set_name(opq, "outprod");
     L = ggml_add(ctx, L, ggml_sum(ctx, opq));
 
+    // CUDA's CROSS_ENTROPY_LOSS kernel rejects this shape (the same rejection the driver hit), so the
+    // scheduler must run it on the CPU while the BF16 matmul gradient above stays on the GPU -- a genuine
+    // two-backend split with both backward rules present.
+    // CUDA has no L2_NORM for a non-contiguous row, so a transposed input forces this node onto the CPU
+    // while the BF16 matmul gradient above stays on the GPU. Both backward rules exist.
+    ggml_tensor * mt  = ggml_transpose(ctx, mix);
+    ggml_tensor * ln  = ggml_l2_norm(ctx, mt, 1e-6f);
+    ggml_set_name(ln, "l2nc");
+    L = ggml_add(ctx, L, ggml_sum(ctx, ln));
+
     ggml_set_name(L, "L");
     ggml_set_loss(L);
 
