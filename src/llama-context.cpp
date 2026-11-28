@@ -4654,14 +4654,20 @@ void llama_context::opt_sync() {
     ggml_backend_sched_synchronize(sched.get());
 }
 
+struct ggml_cgraph * llama_context::opt_graph() const {
+    return opt_res ? opt_res->get_gf() : nullptr;
+}
+
 bool llama_context::opt_alloc(struct ggml_cgraph * gf) {
     ggml_backend_sched_reset(sched.get());
     if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
         LLAMA_LOG_ERROR("%s: failed to allocate the training graph\n", __func__);
         return false;
     }
-    if (opt_ubatch_set && opt_res) {
-        opt_res->set_inputs(&opt_ubatch);
+    if (opt_res && mctx_train) {
+        // read the ubatch fresh: copying it keeps pointers into the memory context's allocator, which is
+        // reused between graph builds, so the copy's token array is dangling by the time we get here
+        opt_res->set_inputs(&mctx_train->get_ubatch());
     } else {
         LLAMA_LOG_WARN("%s: opt_build_graph() was not called, no training inputs to set\n", __func__);
     }

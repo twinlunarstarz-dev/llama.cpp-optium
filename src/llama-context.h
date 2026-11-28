@@ -469,6 +469,12 @@ private:
     // get_gf_res_prev() happens to return at allocation time, whose tensors may belong to a
     // previous graph whose storage the scheduler has already released
     llm_graph_result *                         opt_res = nullptr;
+
+public:
+    // the model's own graph as built by opt_build_graph(): the driver adds its nodes to the graph it
+    // hands to opt_alloc() so that one arena binds the model's input tensors and the backward chain
+    // together, instead of the backward allocation releasing the storage set_inputs() writes into
+    struct ggml_cgraph * opt_graph() const;
     struct ggml_cgraph * gf_train = nullptr;
     llm_graph_result_ptr gf_res_reserve;
 
