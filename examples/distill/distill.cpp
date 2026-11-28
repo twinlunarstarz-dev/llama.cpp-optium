@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -424,6 +425,27 @@ int main(int argc, char ** argv) {
             }
         }
         printf("soft_max nodes=%zu mask rows tested=%zu fully_masked=%zu\n", n_soft, n_rows_tested, n_all_masked);
+    }
+    {
+        // attribute the NaNs: which tensors, how many entries, and where in each tensor
+        std::vector<std::pair<std::string, std::pair<size_t, size_t>>> hits;
+        for (auto * w : segs) {
+            ggml_tensor * gt = ggml_graph_get_grad(gf, w);
+            if (gt == nullptr || gt->data == nullptr) continue;
+            const size_t ne = (size_t) ggml_nelements(gt);
+            std::vector<float> gv(ne);
+            ggml_backend_tensor_get(gt, gv.data(), 0, ne * sizeof(float));
+            size_t nf = 0, first = ne, last = 0;
+            for (size_t i = 0; i < ne; ++i) {
+                if (!std::isfinite(gv[i])) { ++nf; if (i < first) first = i; if (i > last) last = i; }
+            }
+            if (nf) hits.push_back({ w->name, { nf, ne } });
+        }
+        std::stable_sort(hits.begin(), hits.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
+        printf("NANATTR tensors_with_nan=%zu of %zu\n", hits.size(), segs.size());
+        for (size_t i = 0; i < hits.size() && i < 10; ++i) {
+            printf("NANATTR   %-40s %zu of %zu\n", hits[i].first.c_str(), hits[i].second.first, hits[i].second.second);
+        }
     }
     size_t updated = 0, payload_bytes = 0, n_nan = 0, n_nograd = 0;
     double max_abs_update = 0.0;
