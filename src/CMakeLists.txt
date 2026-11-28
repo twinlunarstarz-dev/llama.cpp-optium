@@ -15,6 +15,8 @@ set(LLAMA_CORE_SOURCES
     llama-batch.cpp
     llama-chat.cpp
     llama-context.cpp
+    llama-train-quant.cpp
+    llama-train-quant-fused.cpp
     llama-cparams.cpp
     llama-grammar.cpp
     llama-graph.cpp

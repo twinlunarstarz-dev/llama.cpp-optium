@@ -192,6 +192,44 @@ update_result apply_update_with_error_feedback(
     const sr_config & sr);
 
 // ---------------------------------------------------------------------------
+// Block-fused update (v2 training path)
+// ---------------------------------------------------------------------------
+//
+// Same result as apply_update_with_error_feedback(), but the dequant → update →
+// requant cycle never leaves the block: no FP32 copy of the tensor is ever
+// materialised, and the error-feedback residual is stored block-scaled in
+// `residual_type` (int8) instead of FP32.
+//
+//   proposed = dequant(w) + dequant(residual) + u          (per block)
+//   w         = quantize(proposed)                          (in place)
+//   residual  = quantize(proposed - dequant(w))             (in place)
+//
+// `u` is already scaled by the learning rate; `block_elems` must be a multiple
+// of both the weight block size and the residual block size.
+
+bool apply_update_blockwise(
+    struct ggml_tensor * w,             // quantized payload (read-write)
+    const struct ggml_tensor * u,       // F32 update delta (read-only)
+    struct ggml_tensor * residual,      // block-scaled error feedback (read-write)
+    enum ggml_type residual_type,       // GGML_TYPE_Q8_0
+    uint32_t block_elems,
+    bool stochastic,
+    uint64_t * rng);
+
+// CUDA twin; falls back to the CPU path when the type has no device kernel.
+void ggml_cuda_apply_update_blockwise(
+    struct ggml_tensor * w,
+    const struct ggml_tensor * u,
+    struct ggml_tensor * residual,
+    enum ggml_type residual_type,
+    uint32_t block_elems,
+    bool stochastic,
+    uint64_t * rng);
+
+// True when a device kernel exists for this weight type.
+bool has_cuda_update_kernel(enum ggml_type type);
+
+// ---------------------------------------------------------------------------
 // Same-type round-trip (dequantize → requantize, no update)
 // ---------------------------------------------------------------------------
 //

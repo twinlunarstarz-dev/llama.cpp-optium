@@ -179,7 +179,8 @@ update_result quantize_row_q8_0_stochastic(
 bool is_supported(ggml_type type) {
     if (type >= GGML_TYPE_COUNT) return false;
     if (type == GGML_TYPE_F32) return true;
-    if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) return false;
+    // F16/BF16 are exact-arithmetic payloads: they have to_float and from_float_ref,
+    // so the same block-fused update applies without any widening of the payload.
 
     const auto * traits = ggml_get_type_traits(type);
     const auto * traits_cpu = ggml_get_type_traits_cpu(type);
