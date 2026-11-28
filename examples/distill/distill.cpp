@@ -364,6 +364,36 @@ int main(int argc, char ** argv) {
         printf("released %zu stale gradient buffer bindings before allocation\n", n_release);
     }
     std::vector<ggml_tensor *> saved_order(gf->nodes, gf->nodes + gf->n_nodes);
+    // The scheduler's arena reuses the storage of backward accumulators for backwards temporaries: node 8918
+    // is an in-place RESHAPE of "grad for blk.47.ffn_gate_scale.weight (copy)" whose data pointer lies inside
+    // the residual_alpha accumulator's region, and it is what drives that accumulator fully non-finite. Give
+    // every accumulator leaf a private buffer the arena cannot hand out, exactly as the grad_accs above are.
+    {
+        ggml_backend_buffer_type_t bt_acc = nullptr;
+        if (ggml_backend_dev_t dv = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            bt_acc = ggml_backend_dev_buffer_type(dv);
+        }
+        if (bt_acc == nullptr) bt_acc = ggml_backend_cpu_buffer_type();
+        size_t n_own = 0, n_add = 0, n_nobuf = 0, n_hasbuf = 0, n_notleaf = 0;
+        for (int j = 0; j < gf->n_nodes; ++j) {
+            ggml_tensor * nd = gf->nodes[j];
+            if (nd->op != GGML_OP_ADD || strncmp(nd->name, "grad for ", 9) != 0) continue;
+            ++n_add;
+            ggml_tensor * a0 = nd->src[0];
+            if (!a0) continue;
+            if (a0->op != GGML_OP_NONE) { ++n_notleaf; continue; }
+            if (a0->buffer != nullptr) ++n_hasbuf;
+            if (a0->type != GGML_TYPE_F32) continue;
+            ggml_backend_buffer_t bb = ggml_backend_buft_alloc_buffer(bt_acc, ggml_nbytes(a0));
+            if (bb == nullptr) continue;
+            a0->buffer = bb;
+            a0->data   = ggml_backend_buffer_get_base(bb);
+            ++n_own;
+        }
+        printf("accumulators given private buffers: %zu (grad adds=%zu, not-leaf=%zu, already-buffered=%zu)\n",
+               n_own, n_add, n_notleaf, n_hasbuf);
+    }
+
     if (!ctx->opt_alloc(gf)) { printf("alloc failed\n"); return 2; }
 
     // ggml_opt zeroes every gradient accumulator with ggml_graph_reset before each step. The
@@ -474,20 +504,57 @@ int main(int argc, char ** argv) {
     // arena rewrite the accumulator storage after it has been zeroed, which is exactly what the
     // address-containment scan measured: the accumulator is already non-finite before the first ADD while
     // the contribution added into it is clean.
-    // Compute only the backward suffix of the SAME allocated graph. A separate graph cannot work: every
-    // opt_alloc() begins with ggml_backend_sched_reset(), which frees the forward tensors' buffers and the
-    // scheduler then cannot resolve a backend for them (GGML_ASSERT(src_backend_id != -1)). Shifting the node
-    // pointer keeps the allocation intact, so the zeroed accumulators survive to the accumulation.
+    // Compute the backward suffix in sequential chunks, reading the probed accumulator after each, so the
+    // chunk that poisons it can be named. The zero above is verified to land, so the writer is in here.
+    if (getenv("NQP_SHOW")) {
+        const int k = atoi(getenv("NQP_SHOW"));
+        if (k >= 0 && k < gf->n_nodes) {
+            ggml_tensor * nd = gf->nodes[k];
+            printf("SHOW j=%d op=%s name='%s' type=%s ne=[%lld,%lld] nb=[%zu,%zu] data=%p buf=%p\n",
+                   k, ggml_op_name(nd->op), nd->name, ggml_type_name(nd->type),
+                   (long long) nd->ne[0], (long long) nd->ne[1], nd->nb[0], nd->nb[1], (void *) nd->data,
+                   (void *) nd->buffer);
+            for (int si = 0; si < GGML_MAX_SRC && nd->src[si]; ++si) {
+                ggml_tensor * sc = nd->src[si];
+                printf("  SHOWsrc%d op=%-12s name='%s' type=%s ne=[%lld,%lld] data=%p buf=%p view=%d\n",
+                       si, ggml_op_name(sc->op), sc->name, ggml_type_name(sc->type),
+                       (long long) sc->ne[0], (long long) sc->ne[1], (void *) sc->data, (void *) sc->buffer,
+                       sc->view_src ? 1 : 0);
+            }
+        }
+    }
+
+    ggml_tensor * probe = nullptr;
+    for (int j2 = 0; j2 < gf->n_nodes; ++j2) {
+        ggml_tensor * nd = gf->nodes[j2];
+        if (nd->op == GGML_OP_ADD && strncmp(nd->name, "grad for ", 9) == 0 &&
+            nd->src[0] && nd->src[0]->op == GGML_OP_NONE && nd->src[0]->type == GGML_TYPE_F32) {
+            if (probe == nullptr) probe = nd->src[0];
+            if (strstr(nd->name, "residual_alpha")) { probe = nd->src[0]; break; }
+        }
+    }
     {
         ggml_tensor ** nodes_saved = gf->nodes;
-        const int     n_total     = gf->n_nodes;
-        gf->nodes   += n_nodes_fwd;
-        gf->n_nodes  = n_total - n_nodes_fwd;
-        printf("backward-only compute: %d of %d nodes (forward phase already ran)\n", gf->n_nodes, n_total);
-        const bool ok = ctx->graph_compute(gf, true) == GGML_STATUS_SUCCESS;
+        const int n_total = gf->n_nodes;
+        int lo = n_nodes_fwd, hi = n_total;
+        if (getenv("NQP_SWEEP")) { int a = 0, b = 0, n = 0; if (sscanf(getenv("NQP_SWEEP"), "%d,%d,%d", &a, &b, &n) == 3) { lo = a; hi = b; } }
+        const int span    = hi - lo;
+        const int nch     = getenv("NQP_SWEEP") ? atoi(strrchr(getenv("NQP_SWEEP"), ',') + 1)
+                          : (getenv("NQP_CHUNKS") ? atoi(getenv("NQP_CHUNKS")) : 1);
+        for (int c = 0; c < nch && probe; ++c) {
+            const int a = lo + (int) ((long long) span * c / nch);
+            const int b = lo + (int) ((long long) span * (c + 1) / nch);
+            gf->nodes  = nodes_saved + a;
+            gf->n_nodes = b - a;
+            if (ctx->graph_compute(gf, true) != GGML_STATUS_SUCCESS) { printf("compute failed at chunk %d\n", c); break; }
+            size_t nf = 0;
+            std::vector<float> v((size_t) ggml_nelements(probe));
+            ggml_backend_tensor_get(probe, v.data(), 0, v.size() * sizeof(float));
+            for (float x : v) if (!std::isfinite(x)) ++nf;
+            printf("CHUNK %d nodes=[%d,%d) probe='%s' nonfinite=%zu of %zu\n", c, a, b, probe->name, nf, v.size());
+        }
         gf->nodes   = nodes_saved;
         gf->n_nodes = n_total;
-        if (!ok) { printf("compute failed\n"); return 2; }
     }
 
     // Which node wrote the poisoned accumulator? Pointer equality misses views, so look for any tensor
