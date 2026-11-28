@@ -240,6 +240,7 @@ int main(int argc, char ** argv) {
     ggml_build_forward_expand(gf, loss);
 
     const int n_nodes_fwd = gf->n_nodes;
+    std::vector<int> segs_node_idx;   // k -> node index in gf, filled after the backward graph exists
     // ggml_opt_build's first move: duplicate the forward graph with force_grads, which promotes the
     // parameter leafs to nodes. Without it the grad_accs array below is indexed against nodes that do
     // not contain the parameters, ggml silently falls back to lazily created accumulators, and those
@@ -263,6 +264,10 @@ int main(int argc, char ** argv) {
             // "set" branch on a data-less tensor and replaces the entry with a view of the incoming
             // gradient, which is the aliasing that produced the NaNs
             {
+                // Accumulators stay on the CPU buffer type. Placing them on the GPU while the graph runs on
+                // the CPU makes the scheduler insert internal copy nodes for them, and those copies are not
+                // graph nodes, so no graph scan can see them: they are the only remaining channel by which
+                // a verified-zeroed accumulator can be non-finite before the first accumulation.
                 ggml_backend_buffer_type_t bt = nullptr;
                 if (ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
                     bt = ggml_backend_dev_buffer_type(dev);
@@ -292,7 +297,18 @@ int main(int argc, char ** argv) {
             auto it = by_name.find(w->name);
             if (it != by_name.end()) { w = it->second; ++remapped; }
         }
-        printf("segs remapped to duplicated param nodes: %zu of %zu\n", remapped, segs.size());
+        // resolve each parameter to its node index: gf->grads[i] is the accumulator the backward writes into
+        // for node i, and it does not depend on the hash lookup that was returning different objects
+        std::unordered_map<ggml_tensor *, int> idx_of;
+        for (int i = 0; i < gf->n_nodes; ++i) idx_of[gf->nodes[i]] = i;
+        segs_node_idx.assign(segs.size(), -1);
+        size_t resolved = 0;
+        for (size_t k = 0; k < segs.size(); ++k) {
+            auto it = idx_of.find(segs[k]);
+            if (it != idx_of.end()) { segs_node_idx[k] = it->second; ++resolved; }
+        }
+        printf("segs remapped to duplicated param nodes: %zu of %zu (node indices resolved: %zu)\n",
+               remapped, segs.size(), resolved);
     }
     for (size_t k = 0; k < 3 && k < segs.size(); ++k) {
         int idx = -1;
@@ -957,7 +973,11 @@ int main(int argc, char ** argv) {
 
     for (size_t k = 0; k < segs.size(); ++k) {
         ggml_tensor * w = segs[k];
-        ggml_tensor * g = ggml_graph_get_grad(gf, w);
+        const int nidx = (k < segs_node_idx.size()) ? segs_node_idx[k] : -1;
+        ggml_tensor * g = (nidx >= 0 && gf->grads[nidx] != nullptr) ? gf->grads[nidx] : ggml_graph_get_grad(gf, w);
+        if (k < 3) fprintf(stderr, "GRADSRC k=%zu node_idx=%d grads_arr=%p hash_lookup=%p\n",
+                           k, nidx, (void *) (nidx >= 0 ? gf->grads[nidx] : nullptr),
+                           (void *) ggml_graph_get_grad(gf, w));
         if (!g) { ++n_nograd; if (k < 4) fprintf(stderr, "no grad for %s\n", w->name); continue; }
 
         const size_t nb = ggml_nbytes(w);
