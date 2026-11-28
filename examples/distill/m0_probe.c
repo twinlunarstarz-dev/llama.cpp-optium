@@ -71,6 +71,11 @@ static struct ggml_tensor * b_outprod(struct ggml_context * c, struct ggml_tenso
     p[1] = ggml_new_tensor_2d(c, GGML_TYPE_F32, FF, T);
     return ggml_out_prod(c, p[0], p[1]);
 }
+static struct ggml_tensor * b_outprod_q5(struct ggml_context * c, struct ggml_tensor ** p) {
+    p[0] = ggml_new_tensor_2d(c, GGML_TYPE_Q5_K, HD, FF);
+    p[1] = ggml_new_tensor_2d(c, GGML_TYPE_F32, FF, T);
+    return ggml_out_prod(c, p[0], ggml_transpose(c, p[1]));
+}
 static struct ggml_tensor * b_norm(struct ggml_context * c, struct ggml_tensor ** p) {
     p[0] = ggml_new_tensor_2d(c, GGML_TYPE_F32, HD, T);
     return ggml_l2_norm(c, p[0], 1e-6f);
@@ -103,6 +108,7 @@ int main(int argc, char ** argv) {
     bench_op("mul_mat f16 x f16",  b_mm_f16,  flops, 20, NULL);
     bench_op("mul_mat q5K x f32",  b_mm_q5,   flops, 20, NULL);
     bench_op("out_prod f32 (dW)",  b_outprod, flops, 20, NULL);
+    bench_op("out_prod q5K (dx)",  b_outprod_q5, flops, 20, NULL);
     bench_op("l2_norm f32",        b_norm,    3.0 * HD * T, 200, NULL);
 
     return 0;

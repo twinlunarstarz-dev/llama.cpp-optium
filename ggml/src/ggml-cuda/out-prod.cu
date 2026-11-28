@@ -1,4 +1,5 @@
 #include "out-prod.cuh"
+#include "convert.cuh"
 
 #include <cstdint>
 
@@ -27,6 +28,32 @@ static __global__ void k_compute_out_prod_ptrs(
 void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+
+    if (src0->type != GGML_TYPE_F32) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_is_contiguous(src0));
+
+        cudaStream_t stream = ctx.stream();
+        const int64_t n = ggml_nelements(src0);
+        ggml_cuda_pool_alloc<float> src0_f32_data(ctx.pool(), n);
+
+        ggml_get_to_fp32_cuda(src0->type)(src0->data, src0_f32_data.get(), n, stream);
+
+        ggml_tensor src0_f32 = *src0;
+        src0_f32.type = GGML_TYPE_F32;
+        src0_f32.data = src0_f32_data.get();
+        src0_f32.nb[0] = sizeof(float);
+        src0_f32.nb[1] = src0_f32.nb[0]*src0->ne[0];
+        src0_f32.nb[2] = src0_f32.nb[1]*src0->ne[1];
+        src0_f32.nb[3] = src0_f32.nb[2]*src0->ne[2];
+
+        ggml_tensor dst_f32 = *dst;
+        dst_f32.src[0] = &src0_f32;
+
+        ggml_cuda_out_prod(ctx, &dst_f32);
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
