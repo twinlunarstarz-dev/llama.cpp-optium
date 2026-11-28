@@ -7423,6 +7423,88 @@ void ggml_build_forward_expand(struct ggml_cgraph * cgraph, struct ggml_tensor *
     ggml_build_forward_impl(cgraph, tensor, true, true);
 }
 
+int ggml_graph_split(
+        struct ggml_context * ctx,
+              struct ggml_cgraph * g,
+                 const char ** boundary_names,
+        int n_boundaries,
+        struct ggml_cgraph *** out) {
+    if (ctx == NULL || g == NULL || out == NULL || n_boundaries < 0 || g->n_nodes == 0) {
+        return -1;
+    }
+    *out = NULL;
+
+    int * cuts = (int *) GGML_MALLOC(sizeof(int) * (size_t) (n_boundaries > 0 ? n_boundaries : 1));
+    if (cuts == NULL) {
+        return -1;
+    }
+
+    int prev = -1;
+    for (int b = 0; b < n_boundaries; ++b) {
+        if (boundary_names == NULL || boundary_names[b] == NULL) {
+            GGML_FREE(cuts);
+            return -1;
+        }
+        int pos = -1;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            if (strcmp(g->nodes[i]->name, boundary_names[b]) == 0) {
+                pos = i;
+                break;
+            }
+        }
+        // missing, not strictly after the previous boundary, or nothing left to compute after it
+        if (pos < 0 || pos <= prev || pos >= g->n_nodes - 1) {
+            GGML_FREE(cuts);
+            return -1;
+        }
+        cuts[b] = pos;
+        prev = pos;
+    }
+
+    const int n_seg = n_boundaries + 1;
+    struct ggml_cgraph ** graphs = (struct ggml_cgraph **) GGML_MALLOC(sizeof(struct ggml_cgraph *) * (size_t) n_seg);
+    if (graphs == NULL) {
+        GGML_FREE(cuts);
+        return -1;
+    }
+
+    int start = 0;
+    for (int s = 0; s < n_seg; ++s) {
+        const int end = s < n_boundaries ? cuts[s] : g->n_nodes - 1;
+        const size_t n_this = (size_t) (end - start + 1);
+        struct ggml_cgraph * sg = ggml_new_graph_custom(ctx, n_this + (size_t) g->n_leafs + 1, true);
+
+        for (int i = start; i <= end; ++i) {
+            struct ggml_tensor * node = g->nodes[i];
+            ggml_hash_insert(&sg->visited_hash_set, node);
+            sg->nodes[sg->n_nodes++] = node;
+        }
+        // Anything this segment consumes but does not produce is a boundary input: it must
+        // already hold the value the previous segment computed.
+        for (int i = start; i <= end; ++i) {
+            struct ggml_tensor * node = g->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                struct ggml_tensor * src = node->src[j];
+                if (src == NULL) continue;
+                if (ggml_hash_find(&sg->visited_hash_set, src) != GGML_HASHSET_FULL) continue;
+                int dup = 0;
+                for (int k = 0; k < sg->n_leafs; ++k) {
+                    if (sg->leafs[k] == src) { dup = 1; break; }
+                }
+                if (dup) continue;
+                GGML_ASSERT(sg->n_leafs < (int) sg->size);
+                sg->leafs[sg->n_leafs++] = src;
+            }
+        }
+        graphs[s] = sg;
+        start = end + 1;
+    }
+
+    GGML_FREE(cuts);
+    *out = graphs;
+    return n_seg;
+}
+
 void ggml_build_forward_order(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
     ggml_build_forward_impl(cgraph, tensor, true, false);
 }

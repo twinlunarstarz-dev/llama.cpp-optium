@@ -2890,6 +2890,19 @@ extern "C" {
             struct ggml_cgraph * cgraph,
             struct ggml_tensor * tensor);
 
+    // Split a topologically ordered graph at the given node names.
+    // Returns n_boundaries + 1, or -1 if a boundary name is missing, appears twice, is not in
+    // increasing order, or leaves no node for the segments that follow it.
+    // The returned graphs live in ctx and share the original tensor objects, so a value produced
+    // by one segment is visible to the next without a copy: whatever a segment consumes but does
+    // not produce becomes one of its leafs.
+    GGML_API int ggml_graph_split(
+            struct ggml_context  * ctx,
+            struct ggml_cgraph   * g,
+            const char          ** boundary_names,
+            int                    n_boundaries,
+            struct ggml_cgraph *** out);
+
     // add the tensor and its parents to the graph without marking them for compute
     // the flag is set later, when the tensor is reached from a node that computes
     GGML_API void ggml_build_forward_order(
