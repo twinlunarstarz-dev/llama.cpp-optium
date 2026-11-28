@@ -454,7 +454,7 @@ int main(int argc, char ** argv) {
     {
         // first non-finite gradient in the graph's own topological order (captured before the
         // scheduler reordered anything), plus the finiteness of its inputs
-        size_t n_seen = 0, n_hit = 0;
+        size_t n_seen = 0, n_hit = 0, n_bad = 0;
         for (auto * t : saved_order) {
             const bool is_grad = strncmp(t->name, "grad for ", 9) == 0;
             if (!is_grad || t->type != GGML_TYPE_F32 || t->data == nullptr) continue;
@@ -465,16 +465,26 @@ int main(int argc, char ** argv) {
             ggml_backend_tensor_get(t, v.data(), 0, ns * sizeof(float));
             size_t nf = 0;
             for (size_t i = 0; i < ns; ++i) if (!std::isfinite(v[i])) ++nf;
+            if (nf && n_bad == 0) {
+                printf("GRADFIRST idx=%zu op=%s name='%s' ne=%lld nf=%zu of %zu\n",
+                       n_seen, ggml_op_name(t->op), t->name, (long long) ne, nf, ns);
+            }
+            if (!nf) ++n_hit;
+            if (nf) ++n_bad;
+            if (n_seen <= 10) {
+                printf("GRADSCAN #%zu op=%-14s name='%s' ne=%lld nonfinite=%zu of %zu\n",
+                       n_seen, ggml_op_name(t->op), t->name, (long long) ne, nf, ns);
+                if (nf) continue;
+            }
             if (!nf) continue;
-            ++n_hit;
-            if (n_hit > 4) continue;
+            if (n_bad > 4) continue;
             printf("GRADNAN op=%-14s name='%s' ne=%lld nonfinite=%zu of %zu\n",
                    ggml_op_name(t->op), t->name, (long long) ne, nf, ns);
             for (int s = 0; s < GGML_MAX_SRC && t->src[s] != nullptr; ++s) {
                 ggml_tensor * sr = t->src[s];
                 size_t sfn = 0, sm = 0;
                 if (sr->type == GGML_TYPE_F32 && sr->data) {
-                    const size_t sn = (size_t) std::min<long long>(ggml_nelements(sr), 512);
+                    const size_t sn = (size_t) ggml_nelements(sr);
                     std::vector<float> sv(sn);
                     ggml_backend_tensor_get(sr, sv.data(), 0, sn * sizeof(float));
                     sm = sn;
@@ -484,7 +494,29 @@ int main(int argc, char ** argv) {
                        s, ggml_op_name(sr->op), sr->name, sfn, sm);
             }
         }
-        printf("gradient integrity: scanned=%zu first_nan_nodes=%zu\n", n_seen, n_hit);
+        printf("gradient integrity: scanned=%zu with_nan=%zu\n", n_seen, n_bad);
+    }
+    {
+        // any node that writes into a gradient - directly or through a view - before index 400
+        size_t n_w = 0;
+        for (size_t idx = 0; idx < saved_order.size() && idx < 400; ++idx) {
+            ggml_tensor * t = saved_order[idx];
+            const bool is_grad  = strncmp(t->name, "grad for ", 9) == 0;
+            const bool grad_view = t->view_src != nullptr && strncmp(t->view_src->name, "grad for ", 9) == 0;
+            if (!is_grad && !grad_view) continue;
+            if (t->type != GGML_TYPE_F32 || t->data == nullptr) continue;
+            const size_t ne = (size_t) ggml_nelements(t);
+            const size_t ns = ne < 256 ? ne : 256;
+            std::vector<float> v(ns);
+            ggml_backend_tensor_get(t, v.data(), 0, ns * sizeof(float));
+            size_t nf = 0;
+            for (size_t i = 0; i < ns; ++i) if (!std::isfinite(v[i])) ++nf;
+            printf("GWRITE idx=%zu op=%-12s name='%s' view_src='%s' nf=%zu of %zu first=%g\n",
+                   idx, ggml_op_name(t->op), t->name,
+                   t->view_src ? t->view_src->name : "-", nf, ns, v[0]);
+            if (++n_w >= 14) break;
+        }
+        printf("grad-writer scan done, printed=%zu\n", n_w);
     }
     {
         // attribute the NaNs: which tensors, how many entries, and where in each tensor
