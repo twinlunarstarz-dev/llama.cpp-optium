@@ -2199,6 +2199,47 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+// every tensor that carries trainable parameters, in a stable order, deduplicated by pointer
+void llama_model_base::collect_trainable(std::vector<struct ggml_tensor *> & out) const {
+    auto add = [&out](struct ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        if (t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_F16) {
+            return;
+        }
+        for (struct ggml_tensor * e : out) {
+            if (e == t) {
+                return;
+            }
+        }
+        out.push_back(t);
+    };
+
+    add(model->tok_embd);
+    add(model->type_embd);
+    add(model->pos_embd);
+    add(model->tok_norm);
+    add(model->tok_norm_b);
+    add(model->output_norm);
+    add(model->output_norm_b);
+    add(model->output);
+    add(model->output_b);
+    add(model->output_norm_enc);
+    add(model->cls);
+    add(model->cls_b);
+    add(model->cls_out);
+    add(model->cls_out_b);
+    add(model->cls_norm);
+
+    for (const struct llama_layer & layer : model->layers) {
+        struct llama_layer & l = const_cast<struct llama_layer &>(layer);
+        for (size_t i = 0; i < sizeof(l) / sizeof(struct ggml_tensor *); ++i) {
+            add(reinterpret_cast<struct ggml_tensor **>(&l)[i]);
+        }
+    }
+}
+
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     // TAARDIS/Forge: the same folded-Hadamard scheme under its own metadata
     // namespace (forge.rotation.block[.<basename>] = <size>). Parsed here so the

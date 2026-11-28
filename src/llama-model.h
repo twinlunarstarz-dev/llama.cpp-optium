@@ -1023,6 +1023,10 @@ struct llama_model_base : public llama_model {
     // helper: read the prism.hadamard metadata and record which weights are folded
     void load_hparams_hadamard(llama_model_loader & ml);
 
+    // training: append every tensor that carries trainable parameters, deduplicated by pointer
+    // (looped architectures alias physical blocks, so the same tensor appears at many layers)
+    virtual void collect_trainable(std::vector<struct ggml_tensor *> & out) const;
+
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
 

@@ -167,6 +167,7 @@ struct llama_model_dory : public llama_model_base {
     ggml_tensor * logit_scale = nullptr;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void collect_trainable(std::vector<struct ggml_tensor *> & out) const override;
     struct graph : public llm_graph_context {
         graph(const llama_model_dory & model, const llm_graph_params & params);
     };

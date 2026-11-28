@@ -4557,17 +4557,17 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
 //
 
 static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter param_filter, void * userdata) {
-    if (!tensor || tensor->type != GGML_TYPE_F32) {
+    if (!tensor) {
+        return;
+    }
+    // quantized and bf16 payloads are trainable: their gradients accumulate in an F32
+    // gradient tensor of the same element shape, and the in-place update is applied to the
+    // quantized block payload itself
+    if (tensor->type == GGML_TYPE_I32 || tensor->type == GGML_TYPE_I64 || tensor->type == GGML_TYPE_F16) {
         return;
     }
     if (!param_filter(tensor, userdata)) {
         return;
-    }
-    if (strcmp(tensor->name, "token_embd.weight") == 0) {
-        return; // FIXME
-    }
-    if (strcmp(tensor->name, "rope_freqs.weight") == 0) {
-        return; // FIXME
     }
     ggml_set_param(tensor);
 }
@@ -4596,37 +4596,33 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     sched_need_reserve = true;
     sched_reserve();
 
+    llama_opt_param_filter param_filter = lopt_params.param_filter;
+    void * param_filter_ud              = lopt_params.param_filter_ud;
+
+    const llama_model_base * arch = dynamic_cast<const llama_model_base *>(model);
+    GGML_ASSERT(arch);
+    std::vector<struct ggml_tensor *> trainable;
+    arch->collect_trainable(trainable);
+
+    if (const char * want = getenv("LLAMA_TRAINABLE_ASSERT")) {
+        const size_t n_want = (size_t) atoll(want);
+        if (trainable.size() != n_want) {
+            fprintf(stderr, "opt_init: trainable tensor count %zu != expected %zu\n", trainable.size(), n_want);
+            abort();
+        }
+    }
+    fprintf(stderr, "opt_init: %zu trainable tensors\n", trainable.size());
+
+    for (struct ggml_tensor * t : trainable) {
+        llama_set_param(t, param_filter, param_filter_ud);
+    }
+
     ggml_opt_params opt_params = ggml_opt_default_params(sched.get(), GGML_OPT_LOSS_TYPE_CROSS_ENTROPY);
     opt_params.opt_period      = n_batch / n_ubatch;
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
     opt_ctx = ggml_opt_init(opt_params);
-
-    llama_opt_param_filter param_filter = lopt_params.param_filter;
-    void * param_filter_ud              = lopt_params.param_filter_ud;
-
-  //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
-    llama_set_param(model->type_embd,       param_filter, param_filter_ud);
-    llama_set_param(model->pos_embd,        param_filter, param_filter_ud);
-    llama_set_param(model->tok_norm,        param_filter, param_filter_ud);
-    llama_set_param(model->tok_norm_b,      param_filter, param_filter_ud);
-    llama_set_param(model->output_norm,     param_filter, param_filter_ud);
-    llama_set_param(model->output_norm_b,   param_filter, param_filter_ud);
-    llama_set_param(model->output,          param_filter, param_filter_ud);
-    llama_set_param(model->output_b,        param_filter, param_filter_ud);
-    llama_set_param(model->output_norm_enc, param_filter, param_filter_ud);
-    llama_set_param(model->cls,             param_filter, param_filter_ud);
-    llama_set_param(model->cls_b,           param_filter, param_filter_ud);
-    llama_set_param(model->cls_out,         param_filter, param_filter_ud);
-    llama_set_param(model->cls_out_b,       param_filter, param_filter_ud);
-    llama_set_param(model->cls_norm,        param_filter, param_filter_ud);
-
-    for (struct llama_layer & layer : model->layers) {
-        for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
-            llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
-        }
-    }
 }
 
 void llama_context::opt_epoch_iter(

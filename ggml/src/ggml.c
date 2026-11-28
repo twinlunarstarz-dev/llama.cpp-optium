@@ -7263,6 +7263,13 @@ static void ggml_compute_backward(
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_exp(ctx, src0)));
                     }
                 } break;
+                case GGML_UNARY_OP_SIGMOID: {
+                    // y = sigmoid(x); dy/dx = y*(1-y), so dx = g*y - g*y*y
+                    if (src0_needs_grads) {
+                        struct ggml_tensor * gy = ggml_mul(ctx, grad, tensor);
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_sub(ctx, gy, ggml_mul(ctx, gy, tensor)));
+                    }
+                } break;
                 case GGML_UNARY_OP_SOFTPLUS: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_sigmoid(ctx, src0)));
@@ -7484,7 +7491,8 @@ void ggml_build_backward_expand(
             if (!node->src[j] || ignore_src[j] || !grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])]) {
                 continue;
             }
-            GGML_ASSERT(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16);
+            GGML_ASSERT(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16 ||
+                        node->src[j]->type == GGML_TYPE_BF16 || ggml_is_quantized(node->src[j]->type));
             node_needs_grad = true;
             break;
         }

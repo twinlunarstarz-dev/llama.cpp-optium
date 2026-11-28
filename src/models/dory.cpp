@@ -2,6 +2,33 @@
 
 #include <stdexcept>
 
+// Dory keeps its per-block scales outside llama_layer, so the base walk cannot reach them.
+// Blocks are aliased across loops (scale[il] = scale[first[p]]), hence the dedup in the base.
+void llama_model_dory::collect_trainable(std::vector<struct ggml_tensor *> & out) const {
+    llama_model_base::collect_trainable(out);
+
+    auto add = [&out](struct ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        for (struct ggml_tensor * e : out) {
+            if (e == t) {
+                return;
+            }
+        }
+        out.push_back(t);
+    };
+
+    for (const auto & s : scale) {
+        add(s.alpha);
+        add(s.sqk);
+        add(s.gate);
+        add(s.suv_gate);
+        add(s.suv_up);
+    }
+    add(logit_scale);
+}
+
 void llama_model_dory::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
     ml.get_key(LLM_KV_RECURRENT_LAYER_COUNT, n_recurrent);
