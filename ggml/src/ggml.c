@@ -6963,6 +6963,17 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, grad, src0, eps));
             }
         } break;
+        case GGML_OP_L2_NORM: {
+            // l2_norm(x, eps) = sqrt(ne0) * rms_norm(x, eps/ne0), so the VJP is the
+            // rms_norm VJP scaled by 1/sqrt(ne0) with eps rescaled the same way
+            if (src0_needs_grads) {
+                float eps;
+                memcpy(&eps, tensor->op_params, sizeof(float));
+                const float n = (float) src0->ne[0];
+                struct ggml_tensor * g = ggml_rms_norm_back(ctx, grad, src0, eps/n);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, 1.0f/sqrtf(n), 0.0, false));
+            }
+        } break;
         case GGML_OP_MUL_MAT: {
             // https://cs231n.github.io/optimization-2/#staged
             // # forward pass
