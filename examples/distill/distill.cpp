@@ -136,6 +136,18 @@ int main(int argc, char ** argv) {
         for (int64_t v = 0; v < n_vocab; ++v) srow[v] /= (float) n_row;
     }
     const float loss_val = (float) (loss_sum / (double) n_row);
+    {
+        size_t nf_lg = 0, nf_seed = 0;
+        float mx_lg = -3.4e38f, mn_lg = 3.4e38f;
+        for (size_t i = 0; i < lg.size(); ++i) {
+            if (!std::isfinite(lg[i])) { ++nf_lg; continue; }
+            if (lg[i] > mx_lg) mx_lg = lg[i];
+            if (lg[i] < mn_lg) mn_lg = lg[i];
+        }
+        for (size_t i = 0; i < seedv.size(); ++i) if (!std::isfinite(seedv[i])) ++nf_seed;
+        printf("forward logits: nonfinite=%zu min=%.4f max=%.4f | seed nonfinite=%zu\n",
+               nf_lg, mx_lg, mn_lg, nf_seed);
+    }
 
     // ---- phase B: seed the backward with that gradient and train the segment ----
     struct ggml_tensor * seed = ggml_new_tensor_4d(copt, GGML_TYPE_F32,
@@ -214,6 +226,27 @@ int main(int argc, char ** argv) {
     if (audit && n_cpu != 0) { printf("audit refused: %d CPU-assigned nodes\n", n_cpu); return 3; }
 
     {
+        {
+            int shown = 0, nnan_nodes = 0;
+            float tmp[8];
+            for (int j = 0; j < gf->n_nodes && shown < 4; ++j) {
+                ggml_tensor * t = gf->nodes[j];
+                if (!t || !t->data || ggml_nelements(t) < 1 || t->type != GGML_TYPE_F32) continue;
+                const size_t ncheck = (size_t) std::min<int64_t>(ggml_nelements(t), 8);
+                ggml_backend_tensor_get(t, tmp, 0, ncheck * sizeof(float));
+                bool bad = false;
+                for (size_t q = 0; q < ncheck; ++q) if (!std::isfinite(tmp[q])) bad = true;
+                if (!bad) continue;
+                ++nnan_nodes;
+                if (shown < 4) {
+                    printf("FIRST NAN node j=%d op=%s name='%s' ne=%lld sample=%g %g %g\n", j,
+                           ggml_op_name(t->op), t->name ? t->name : "", (long long) ggml_nelements(t),
+                           tmp[0], ncheck > 1 ? tmp[1] : 0.0f, ncheck > 2 ? tmp[2] : 0.0f);
+                    ++shown;
+                }
+            }
+            printf("nodes with a non-finite result: %d\n", nnan_nodes);
+        }
         {
             ggml_tensor * gl = ggml_graph_get_grad(gf, logits_c);
             if (!gl) printf("grad(logits) = none\n");
