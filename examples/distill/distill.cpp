@@ -263,7 +263,8 @@ int main(int argc, char ** argv) {
     }
     batch.n_tokens = seq;
 
-    llama_train_grad_params gp = { (uint32_t) seq, /*cpu_only=*/true, verbose };
+    llama_train_grad_params gp = { (uint32_t) seq, /*cpu_only=*/true, verbose, 8,
+                                   /*whole_backward=*/false };
     struct llama_train_grad * eng = llama_train_grad_init(ctx, &gp);
     if (!eng) { fprintf(stderr, "gradient engine init failed\n"); return 2; }
 
@@ -290,7 +291,9 @@ int main(int argc, char ** argv) {
     if (!forward_and_loss(&dlogits, &loss0)) { fprintf(stderr, "forward failed\n"); return 2; }
     printf("forward: loss=%.6f dlogits=%zu\n", loss0, dlogits.size());
 
-    if (!llama_train_grad_backward(eng, dlogits.data(), dlogits.size())) {
+    // The whole-graph backward needs ~98 GiB at 4B and cannot fit on this host; the segmented
+    // path expands one virtual-layer at a time and is the engine's memory-bounded contract.
+    if (!llama_train_grad_backward_segmented(eng, dlogits.data(), dlogits.size())) {
         fprintf(stderr, "backward failed\n");
         return 2;
     }

@@ -139,12 +139,15 @@ void llama_train_grad_free(struct llama_train_grad * g) {
     unflag_all(g->trainable);
     if (g->buf) {
         ggml_backend_buffer_free(g->buf);
+        g->buf = nullptr;
     }
-    if (g->copt) {
-        ggml_free(g->copt);
-    }
+    // g->copt is the graph context handed out by g->res->get_ctx(); deleting the result frees it.
+    // Freeing it here as well is a double free at teardown ("free(): double free detected in
+    // tcache 2"). The rebuild path above already relies on the result owning it.
+    g->copt = nullptr;
     if (g->res) {
         g->ctx->opt_free_graph_own(g->res);
+        g->res = nullptr;
     }
     if (g->backend) {
         ggml_backend_free(g->backend);
