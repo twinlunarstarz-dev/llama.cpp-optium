@@ -212,6 +212,23 @@ struct llama_context {
     void opt_sync();
     bool opt_alloc_and_compute(struct ggml_cgraph * gf);
     void opt_collect_trainable(std::vector<struct ggml_tensor *> & out) const;
+    // counts the nodes of the training graph and how many the scheduler assigned to the CPU
+    int  opt_audit_ops(int * n_nodes, int * n_cpu) const;
+    int  opt_dump_graph(const char * path) const;
+    // compute a graph the caller has already assembled and allocated with opt_alloc()
+    bool opt_compute(struct ggml_cgraph * gf);
+
+    // Rebuild the training graph in a graph_result owned by the caller, so the driver can append its
+    // loss, expand the whole backward and allocate everything in one ggml_backend_alloc_ctx_tensors
+    // call (the allocation pattern ggml_opt uses, without the scheduler in the way).
+    bool opt_inputs_from_batch(const llama_batch & batch);
+    bool opt_build_graph_own(const llama_batch & batch, int64_t max_nodes,
+                             struct llm_graph_result ** out_res,
+                             struct ggml_cgraph ** out_gf,
+                             struct ggml_tensor ** out_tokens,
+                             struct ggml_tensor ** out_logits,
+                             const llama_ubatch ** out_ubatch);
+    void opt_free_graph_own(struct llm_graph_result * res);
 
     // TODO: more flexible combinations of logical/physical batch size and context size
     void opt_epoch(

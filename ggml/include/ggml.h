@@ -2903,6 +2903,20 @@ extern "C" {
             int                    n_boundaries,
             struct ggml_cgraph *** out);
 
+    // Append a tensor to a graph without walking its parents. `node` is scheduled for compute,
+    // `leaf` is not; both are entered into the graph's visited set so that a partial graph built
+    // out of these calls is safe to hand to ggml_build_backward_expand (which looks every source
+    // up in that set). Used by segment-wise training to build a graph from a slice of another.
+    GGML_API bool ggml_graph_has_tensor (struct ggml_cgraph * cgraph, const struct ggml_tensor * t);
+    GGML_API bool ggml_graph_append_node(struct ggml_cgraph * cgraph, struct ggml_tensor * node);
+    GGML_API bool ggml_graph_append_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor * leaf);
+    // allocate the grads/grad_accs arrays of an existing graph, so ggml_build_backward_expand can be
+    // used on a graph that was created without them
+    GGML_API bool ggml_graph_alloc_grads(struct ggml_cgraph * cgraph);
+    // move a tensor that the graph recorded as a leaf into the node list, so that a weight that the
+    // model only reads can still be a trainable node
+    GGML_API bool ggml_graph_promote_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor * t);
+
     // add the tensor and its parents to the graph without marking them for compute
     // the flag is set later, when the tensor is reached from a node that computes
     GGML_API void ggml_build_forward_order(

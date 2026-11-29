@@ -6888,7 +6888,14 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_MUL: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, src1));
+                struct ggml_tensor * tmp = ggml_mul(ctx, grad, src1);
+                if (!ggml_are_same_shape(src0, src1)) {
+                    // src0 is the broadcast operand (a learned scale multiplying activations): the
+                    // gradient has to be summed over the broadcast dimensions, exactly as the src1
+                    // branch below does, or the parameter receives one slice instead of the sum
+                    tmp = ggml_repeat_back(ctx, tmp, src0);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc0, tmp);
             }
             if (src1_needs_grads) {
                 struct ggml_tensor * tmp = ggml_mul(ctx, src0, grad);
@@ -7509,6 +7516,95 @@ int ggml_graph_split(
     GGML_FREE(cuts);
     *out = graphs;
     return n_seg;
+}
+
+
+bool ggml_graph_has_tensor(struct ggml_cgraph * cgraph, const struct ggml_tensor * t) {
+    if (cgraph == NULL || t == NULL) {
+        return false;
+    }
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, (struct ggml_tensor *) t);
+    return pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, pos);
+}
+
+bool ggml_graph_alloc_grads(struct ggml_cgraph * cgraph) {
+    if (cgraph == NULL) {
+        return false;
+    }
+    if (cgraph->grads && cgraph->grad_accs) {
+        return true;
+    }
+    const size_t n = cgraph->visited_hash_set.size;
+    if (!cgraph->grads) {
+        cgraph->grads = (struct ggml_tensor **) calloc(n, sizeof(struct ggml_tensor *));
+    }
+    if (!cgraph->grad_accs) {
+        cgraph->grad_accs = (struct ggml_tensor **) calloc(n, sizeof(struct ggml_tensor *));
+    }
+    return cgraph->grads != NULL && cgraph->grad_accs != NULL;
+}
+
+bool ggml_graph_promote_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor * t) {
+    if (cgraph == NULL || t == NULL) {
+        return false;
+    }
+    for (int i = 0; i < cgraph->n_leafs; ++i) {
+        if (cgraph->leafs[i] != t) {
+            continue;
+        }
+        memmove(&cgraph->leafs[i], &cgraph->leafs[i + 1],
+                (size_t) (cgraph->n_leafs - i - 1) * sizeof(struct ggml_tensor *));
+        --cgraph->n_leafs;
+        if (cgraph->n_nodes >= (int) cgraph->size) {
+            return false;
+        }
+        cgraph->nodes[cgraph->n_nodes++] = t;
+        return true;
+    }
+    return false;
+}
+
+bool ggml_graph_append_node(struct ggml_cgraph * cgraph, struct ggml_tensor * node) {
+    if (cgraph == NULL || node == NULL) {
+        return false;
+    }
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, node);
+    if (pos == GGML_HASHSET_FULL) {
+        return false;
+    }
+    if (ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
+        return false;
+    }
+    if (cgraph->n_nodes >= (int) cgraph->size) {
+        return false;
+    }
+    ggml_hash_insert(&cgraph->visited_hash_set, node);
+    cgraph->use_counts[pos] = 0;
+    if (strlen(node->name) == 0) {
+        ggml_format_name(node, "node_%d", cgraph->n_nodes);
+    }
+    cgraph->nodes[cgraph->n_nodes++] = node;
+    return true;
+}
+
+bool ggml_graph_append_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor * leaf) {
+    if (cgraph == NULL || leaf == NULL) {
+        return false;
+    }
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, leaf);
+    if (pos == GGML_HASHSET_FULL) {
+        return false;
+    }
+    if (ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
+        return false;
+    }
+    if (cgraph->n_leafs >= (int) cgraph->size) {
+        return false;
+    }
+    ggml_hash_insert(&cgraph->visited_hash_set, leaf);
+    cgraph->use_counts[pos] = 0;
+    cgraph->leafs[cgraph->n_leafs++] = leaf;
+    return true;
 }
 
 void ggml_build_forward_order(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {

@@ -379,3 +379,12 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# NQP gradient-engine assertions (spec 14: tests are the deliverable, run by ctest -R nqp).
+# Both are synthetic. They build the op chain Dory uses for its learned scales and compare the
+# analytic gradient against a closed-form reference, so a broken VJP fails here instead of
+# surfacing as a bad training step. test-nqp-train-grad-synth covers a broadcast multiply into an
+# f32 parameter; test-nqp-train-grad-bf16 covers the same into a bf16 parameter through the cast
+# dory.cpp performs, which also exercises the CPY VJP that carries the gradient back to the leaf.
+llama_build_and_test(test-train-grad-synth.cpp NAME test-nqp-train-grad-synth LINK ggml LABEL nqp)
+llama_build_and_test(test-train-grad-bf16.cpp NAME test-nqp-train-grad-bf16 LINK ggml LABEL nqp)

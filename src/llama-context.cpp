@@ -4658,8 +4658,142 @@ void llama_context::opt_collect_trainable(std::vector<struct ggml_tensor *> & ou
     arch->collect_trainable(out);
 }
 
+int llama_context::opt_dump_graph(const char * path) const {
+    if (!opt_res) {
+        return -1;
+    }
+    struct ggml_cgraph * gf = opt_res->get_gf();
+    if (!gf) {
+        return -1;
+    }
+    FILE * f = fopen(path, "w");
+    if (!f) {
+        return -1;
+    }
+    const int n = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n; ++i) {
+        struct ggml_tensor * node = ggml_graph_node(gf, i);
+        fprintf(f, "%6d %-14s %-34s ne=[%lld,%lld,%lld,%lld] type=%s\n", i,
+                ggml_op_name(node->op), node->name,
+                (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2],
+                (long long) node->ne[3], ggml_type_name(node->type));
+    }
+    fclose(f);
+    return n;
+}
+
+int llama_context::opt_audit_ops(int * n_nodes, int * n_cpu) const {
+    if (!sched || !opt_res) {
+        return -1;
+    }
+    struct ggml_cgraph * gf = opt_res->get_gf();
+    if (!gf) {
+        return -1;
+    }
+    int nodes = 0, cpu = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        struct ggml_tensor * node = ggml_graph_node(gf, i);
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+        if (!b) {
+            continue;
+        }
+        ++nodes;
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ++cpu;
+        }
+    }
+    if (n_nodes) *n_nodes = nodes;
+    if (n_cpu)   *n_cpu   = cpu;
+    return 0;
+}
+
 void llama_context::opt_sync() {
     ggml_backend_sched_synchronize(sched.get());
+}
+
+bool llama_context::opt_inputs_from_batch(const llama_batch & batch) {
+    const auto & ubatch_src = batch;
+
+    // the training graph reads the current ubatch, but the memory module still tracks positions:
+    // clearing it keeps every micro-batch starting at position 0
+    if (memory) {
+        memory->clear(true);
+    }
+
+    balloc_train = std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd());
+    {
+        llama_batch_compat compat(this, ubatch_src);
+        if (!balloc_train->init(*compat.batch_ext, model.vocab, true)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+            return false;
+        }
+    }
+    mctx_train = memory->init_batch(*balloc_train, cparams.n_ubatch, true);
+    if (!mctx_train || mctx_train->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: could not initialize batch\n", __func__);
+        return false;
+    }
+    if (!mctx_train->apply()) {
+        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+        return false;
+    }
+
+    const auto & ubatch = mctx_train->get_ubatch();
+    opt_ubatch_tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+    opt_ubatch = ubatch;
+    opt_ubatch.token = opt_ubatch_tokens.data();
+    if (ubatch.embd && model.hparams.n_embd > 0) {
+        opt_ubatch_embd.assign(ubatch.embd, ubatch.embd + (size_t) ubatch.n_tokens * (size_t) model.hparams.n_embd);
+        opt_ubatch.embd = opt_ubatch_embd.data();
+    }
+    opt_ubatch_set = true;
+    n_outputs = ubatch.n_tokens;
+    return true;
+}
+
+bool llama_context::opt_build_graph_own(const llama_batch & batch, int64_t max_nodes,
+                                        struct llm_graph_result ** out_res,
+                                        struct ggml_cgraph ** out_gf,
+                                        struct ggml_tensor ** out_tokens,
+                                        struct ggml_tensor ** out_logits,
+                                        const llama_ubatch ** out_ubatch) {
+    GGML_ASSERT(out_res && out_gf && out_tokens && out_logits && out_ubatch);
+    if (!cparams.training) {
+        LLAMA_LOG_ERROR("%s: opt_prepare_training() must be called first\n", __func__);
+        return false;
+    }
+
+    auto * res = new llm_graph_result(max_nodes);
+    res->reset();
+
+    if (!opt_inputs_from_batch(batch)) {
+        delete res;
+        return false;
+    }
+
+    const auto gparams = graph_params(res, opt_ubatch, mctx_train.get(),
+                                      ctx_type_to_graph_type(cparams.ctx_type));
+    if (!model.build_graph(gparams)) {
+        LLAMA_LOG_ERROR("%s: failed to build the training graph\n", __func__);
+        delete res;
+        return false;
+    }
+
+    *out_res    = res;
+    *out_gf     = res->get_gf();
+    *out_tokens = res->get_inp_tokens();
+    *out_logits = res->get_logits();
+    *out_ubatch = &opt_ubatch;
+    return *out_gf && *out_tokens && *out_logits;
+}
+
+void llama_context::opt_free_graph_own(struct llm_graph_result * res) {
+    delete res;
+}
+
+bool llama_context::opt_compute(struct ggml_cgraph * gf) {
+    return graph_compute(gf, true) == GGML_STATUS_SUCCESS;
 }
 
 struct ggml_cgraph * llama_context::opt_graph() const {
