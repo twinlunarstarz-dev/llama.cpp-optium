@@ -886,6 +886,20 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP)
+    // Under unified memory a device-side memset faults every page of the allocation onto the GPU.
+    // Buffers that are mostly idle - above all a KV cache sized for a 180k context and cleared at
+    // init - then hold VRAM they never use and evict model weights from an already oversubscribed
+    // card. Measured on Inkling-2-Mini (RTX 2060, 12 GiB): 14.85 t/s decode with the untouched KV
+    // resident on the device vs 19.50 t/s with the same KV kept in host memory. Managed pages are
+    // host addressable, so zero them from the host; they migrate to the device only once a kernel
+    // actually touches them.
+    if (ggml_cuda_unified_memory_enabled() && getenv("GGML_CUDA_UVM_CLEAR_DEVICE") == nullptr) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        memset(ctx->dev_ptr, value, buffer->size);
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
