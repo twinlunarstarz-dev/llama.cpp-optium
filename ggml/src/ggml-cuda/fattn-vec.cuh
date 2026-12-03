@@ -296,8 +296,8 @@ static __global__ void flash_attn_ext_vec(
                     sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                 }
 
-                if (bias_h.table) {
-                    sum += bias_h.add(0.0f, j, i_KQ);
+                if (bias_h.table && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    sum += bias_h.add(0.0f, j, k_VKQ_0 + i_KQ);
                 }
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
 
