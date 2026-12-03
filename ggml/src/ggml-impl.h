@@ -753,9 +753,12 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outputs, num_outputs);
 }
 
+GGML_API bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a);
+
 #ifdef __cplusplus
 }
 #endif
+
 
 #ifdef __cplusplus
 #include <array>
