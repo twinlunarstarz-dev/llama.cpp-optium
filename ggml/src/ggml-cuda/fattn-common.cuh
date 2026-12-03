@@ -18,6 +18,23 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+struct fattn_indexed_bias {
+    const float   * table;
+    const int32_t * indices;
+    int64_t n_bins;
+    int64_t n_keys;
+    int64_t query_stride;
+
+    __device__ fattn_indexed_bias for_head(int64_t first_query, int head) const {
+        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride};
+    }
+
+    __device__ float add(float mask, int query, int key) const {
+        const int bin = indices[query*n_keys + key];
+        return bin >= 0 && bin < n_bins ? mask + table[query*query_stride + bin] : mask;
+    }
+};
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -25,6 +42,7 @@ typedef void (* fattn_kernel_t)(
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const fattn_indexed_bias bias,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
         const float scale,
@@ -1116,6 +1134,12 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const bool has_bias = ggml_flash_attn_ext_has_indexed_bias(dst);
+    const ggml_tensor * bias_table   = has_bias ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_indices = has_bias ? dst->src[7] : nullptr;
+    const fattn_indexed_bias bias = has_bias ? fattn_indexed_bias{
+        (const float *) bias_table->data, (const int32_t *) bias_indices->data,
+        bias_table->ne[0], bias_indices->ne[0], bias_table->ne[0]*bias_table->ne[1]} : fattn_indexed_bias{};
 
     ggml_tensor * KQV = dst;
 
@@ -1383,6 +1407,7 @@ void launch_fattn(
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
+        bias,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],

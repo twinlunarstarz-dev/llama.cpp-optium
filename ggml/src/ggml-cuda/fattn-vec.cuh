@@ -25,6 +25,7 @@ static __global__ void flash_attn_ext_vec(
         const char * mask_ptr,
         const char * sinks_ptr,
         const int  * KV_max_ptr,
+        const fattn_indexed_bias bias,
         float      * dst_ptr,
         float2     * dst_meta_ptr,
         const float scale,
@@ -116,6 +117,9 @@ static __global__ void flash_attn_ext_vec(
         (ne32 > 1 ? int64_t(nb32)*head : 0));
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
+
+    const int64_t q_base = int64_t(sequence)*int64_t(ne01.z) + ic0;
+    const fattn_indexed_bias bias_h = bias.table ? bias.for_head(q_base, head) : bias;
 
     static_assert(D % (2*WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
     constexpr int nwarps = nthreads / WARP_SIZE;
@@ -292,6 +296,9 @@ static __global__ void flash_attn_ext_vec(
                     sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                 }
 
+                if (bias_h.table) {
+                    sum += bias_h.add(0.0f, j, i_KQ);
+                }
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
 
                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {

@@ -797,6 +797,7 @@ static __global__ void flash_attn_tile(
         const char * mask_ptr,
         const char * sinks_ptr,
         const int  * KV_max_ptr,
+        const fattn_indexed_bias bias,
         float      * dst_ptr,
         float2     * dst_meta_ptr,
         const float scale,

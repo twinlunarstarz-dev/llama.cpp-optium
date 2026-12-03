@@ -646,6 +646,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, 
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+    // indexed bias: the compact table is read by the vec kernel only in this fork
+    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+        if (!can_use_vector_kernel || (mask && mask->ne[2] > 1)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_VEC;
+    }
+
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {
