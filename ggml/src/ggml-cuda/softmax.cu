@@ -212,98 +212,154 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
 
     const cg::grid_group g = cg::this_grid();
 
-    const int tid               = threadIdx.x;
-    const int col_start         = blockIdx.x * blockDim.x + tid;
-    const int n_elem_per_thread = 4;
+    const int tid       = threadIdx.x;
+    const int col_start = blockIdx.x * blockDim.x + tid;
+    const int step_size = gridDim.x * blockDim.x;
 
-    float     local_vals[n_elem_per_thread] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-    float     local_max                     = -INFINITY;
-    const int step_size                     = gridDim.x * blockDim.x;
+    if constexpr (n_elem_per_thread > 0) {
+        float local_vals[n_elem_per_thread];
+        float local_max = -INFINITY;
 
-    // Compute thread-local max
-    for (int col = col_start; col < p.ncols;) {
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            local_max     = fmaxf(local_max, local_vals[i]);
         }
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            local_max = fmaxf(local_max, local_vals[i]);
+
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        if (tid == 0) {
+            tmp_maxs[blockIdx.x] = local_max;
         }
-        col += step_size * n_elem_per_thread;
-    }
+        g.sync();
 
-    // Compute CTA-level max
-    local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
-
-    // Store CTA-level max to GMEM
-    if (tid == 0) {
-        tmp_maxs[blockIdx.x] = local_max;
-    }
-    g.sync();
-
-    // Compute compute global max from CTA-level maxs
-    assert(gridDim.x < blockDim.x);  // currently we only support this case
-    if (tid < gridDim.x) {
-        local_max = tmp_maxs[tid];
-    } else {
         local_max = -INFINITY;
-    }
-    local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
-
-    // Compute softmax dividends, accumulate divisor
-    float tmp_expf = 0.0f;
-    for (int col = col_start; col < p.ncols;) {
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
-            local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            local_max = fmaxf(local_max, tmp_maxs[i]);
         }
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        float tmp_expf = 0.0f;
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             if (idx < p.ncols) {
                 const float tmp = expf(local_vals[i] - local_max);
-                tmp_expf += tmp;
-                dst[idx] = tmp;
+                local_vals[i]   = tmp;
+                tmp_expf       += tmp;
             }
         }
-        col += step_size * n_elem_per_thread;
-    }
 
-    // Reduce divisor within CTA
-    tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
 
-    // Store CTA-level sum to GMEM
-    if (tid == 0) {
-        tmp_sums[blockIdx.x] = tmp_expf;
-    }
-    g.sync();
+        if (tid == 0) {
+            tmp_sums[blockIdx.x] = tmp_expf;
+        }
+        g.sync();
 
-    // Compute global sum from CTA-level sums
-    if (tid < gridDim.x) {
-        tmp_expf = tmp_sums[tid];
-    } else {
         tmp_expf = 0.0f;
-    }
-    tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
-
-    // Divide dividend by global sum + store data
-    for (int col = col_start; col < p.ncols;) {
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
-            local_vals[i] = idx < p.ncols ? dst[idx] : -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            tmp_expf += tmp_sums[i];
         }
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        const float inv_sum = 1.0f / tmp_expf;
+
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             if (idx < p.ncols) {
-                dst[idx] = local_vals[i] / tmp_expf;
+                dst[idx] = local_vals[i] * inv_sum;
             }
         }
-        col += step_size * n_elem_per_thread;
+    } else {
+        const int n_elem = 4;
+        float local_vals[n_elem] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+        float local_max          = -INFINITY;
+
+        // Compute thread-local max
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                local_max = fmaxf(local_max, local_vals[i]);
+            }
+            col += step_size * n_elem;
+        }
+
+        // Compute CTA-level max
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        // Store CTA-level max to GMEM
+        if (tid == 0) {
+            tmp_maxs[blockIdx.x] = local_max;
+        }
+        g.sync();
+
+        // Compute compute global max from CTA-level maxs
+        local_max = -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            local_max = fmaxf(local_max, tmp_maxs[i]);
+        }
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        // Compute softmax dividends, accumulate divisor
+        float tmp_expf = 0.0f;
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                if (idx < p.ncols) {
+                    const float tmp = expf(local_vals[i] - local_max);
+                    tmp_expf += tmp;
+                    dst[idx] = tmp;
+                }
+            }
+            col += step_size * n_elem;
+        }
+
+        // Reduce divisor within CTA
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        // Store CTA-level sum to GMEM
+        if (tid == 0) {
+            tmp_sums[blockIdx.x] = tmp_expf;
+        }
+        g.sync();
+
+        // Compute global sum from CTA-level sums
+        tmp_expf = 0.0f;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            tmp_expf += tmp_sums[i];
+        }
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        // Divide dividend by global sum + store data
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? dst[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                if (idx < p.ncols) {
+                    dst[idx] = local_vals[i] / tmp_expf;
+                }
+            }
+            col += step_size * n_elem;
+        }
     }
 }
 
