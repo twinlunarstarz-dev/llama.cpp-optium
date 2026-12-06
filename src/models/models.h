@@ -2833,6 +2833,20 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * input,
                             int   il);
 
+        // looped-trunk ops (no-ops on the stock path): row RMS in fp32, the workspace-entry
+        // op, the cross-pass mixers and the per-pass lora overlays on the shared weights
+        ggml_tensor * build_row_rms(ggml_tensor * x, float eps);
+        ggml_tensor * build_loop_entry(const struct llama_model_qwen4exp_loop * loop, int p_idx,
+                ggml_tensor * anchor, ggml_tensor * s_prev);
+        ggml_tensor * build_loop_mixer(const struct llama_model_qwen4exp_loop * loop, int p_idx, int lid,
+                ggml_tensor * x, ggml_tensor * s_prev);
+        ggml_tensor * build_loop_lora_delta(ggml_tensor * x, const char * module, int il);
+        ggml_tensor * apply_loop_lora(ggml_tensor * cur, ggml_tensor * x, const char * module, int il);
+
+        // overlay state, set while the extra passes and the coda are built
+        const struct llama_model_qwen4exp_loop * ov_loop = nullptr;
+        int  ov_pass = 0; // pass gate index, T-1 gates for the core, one scale for the coda
+        bool ov_coda = false;
         const llama_model & model;
     };
 
@@ -2873,6 +2887,61 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
     std::string adapter_path;
     struct ggml_context * adapter_ctx = nullptr;
     std::map<std::string, ggml_tensor *> adapter_tensors;
+
+    const llama_model_qwen4exp_loop * as_qwen4exp_loop() const override { return this; }
+
+    // T-pass recurrence weights folded out of the sidecar, materialised into loop_buf
+    struct ggml_context * loop_ctx = nullptr;
+    ggml_backend_buffer_t loop_buf  = nullptr;
+    bool loop_ready = false;
+
+    // workspace-entry op, shared by every extra pass
+    ggml_tensor * entry_a      = nullptr; // [2*hc*n_embd, entry_rank]
+    ggml_tensor * entry_b      = nullptr; // [entry_rank, hc*n_embd]
+    ggml_tensor * entry_norm_a = nullptr; // [n_embd, hc]
+    ggml_tensor * entry_norm_s = nullptr;
+
+    struct loop_pass {
+        ggml_tensor * gs_tanh = nullptr; // [n_embd, hc]
+        ggml_tensor * gm_eff  = nullptr; // [n_embd, hc]
+    };
+    std::vector<loop_pass> pass_gates; // [n_passes - 1]
+
+    struct loop_mixer {
+        ggml_tensor * mix_a = nullptr; // [hc*n_embd, mixer_rank]
+        ggml_tensor * mix_b = nullptr; // [mixer_rank, hc*n_embd]
+        ggml_tensor * norm  = nullptr; // [n_embd, hc]
+        std::vector<ggml_tensor *> g_eff; // [n_embd, hc] per pass
+        std::vector<ggml_tensor *> op_dk; // 1 + folded dkappa, per pass
+    };
+    std::map<uint32_t, loop_mixer> mixers;
+
+    // per-projection overlays on the shared core weights; pairs whose lora_b is all zero
+    // are dropped at load, a zero overlay is an exact no-op
+    struct loop_lora {
+        ggml_tensor * a = nullptr;     // [n_in, rank]
+        ggml_tensor * b = nullptr;     // [rank, n_out] (full rows, see row_off)
+        int64_t row_off = 0;           // first target row inside b (split fused targets)
+        int64_t n_out   = 0;           // target rows this overlay drives
+        std::vector<ggml_tensor *> gate; // [rank, 1] per pass; coda pairs keep one scale vector
+    };
+    std::map<std::pair<int, std::string>, loop_lora> loras;
+
+    // folds the sidecar into the loop op weights, called at the end of post_arch_tensors
+    void build_loop_ops(gguf_context * gctx, const std::function<void(const std::string &)> & fail);
+
+    // config echoes of the adapter the graph reads back
+    uint32_t entry_rank = 0;
+    uint32_t mixer_rank = 0;
+    uint32_t max_trained_passes = 0;
+    float    lora_alpha = 32.0f;
+    float    loop_cd_omega = 0.0f;
+    bool     loop_cd_rms_match = false;
+    bool     delta_rms_match = false;
+    bool     per_pass_cond = true;
+    std::string s_hat_mode = "rms_match";
+    std::string loop_cd_ref = "first";
+    std::string loop_cd_rms_mode = "per_stream";
 };
 
 struct llama_model_qwen35moe : public llama_model_base {

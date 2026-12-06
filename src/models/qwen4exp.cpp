@@ -491,7 +491,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
+    const auto * loop = model.as_qwen4exp_loop();
+    const bool looped = loop && loop->loop_ready && loop->n_passes > 1;
+
+    auto run_layer = [&](int il, bool last_trunk) {
         res->t_layer_inp[il] = res_hc;
 
         if (hparams.is_ple(il)) {
@@ -515,7 +518,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (last_trunk && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
             inject = ggml_get_rows(ctx0, inject, inp_out_ids);
@@ -542,6 +545,81 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+    };
+
+    if (!looped) {
+        for (int il = 0; il < n_layer; ++il) {
+            run_layer(il, il == n_layer - 1);
+        }
+    } else {
+        const int cs   = (int) loop->core_start;
+        const int ce   = (int) loop->core_end;
+        const int span = ce - cs;
+        const int T    = (int) loop->n_passes;
+
+        for (int il = 0; il < cs; ++il) {
+            run_layer(il, false);
+        }
+        ggml_tensor * anchor_h = res_hc;
+
+        // pass 0 runs the bare base layers, its exit seeds the recurrence
+        for (int il = cs; il < ce; ++il) {
+            run_layer(il, false);
+        }
+        ggml_tensor * s_0    = res_hc;
+        ggml_tensor * s_prev = s_0;
+        ggml_tensor * s_pen  = s_0;
+
+        for (int p = 1; p < T; ++p) {
+            if (p == T - 1) {
+                s_pen = s_prev;
+            }
+            ov_loop = loop;
+            ov_pass = p - 1;
+            ov_coda = false;
+            res_hc = build_loop_entry(loop, p - 1, anchor_h, s_prev);
+            for (int off = 0; off < span; ++off) {
+                const int lid = cs + off;
+                if (loop->mixers.count((uint32_t) lid)) {
+                    res_hc = build_loop_mixer(loop, p - 1, lid, res_hc, s_prev);
+                }
+                run_layer(loop->n_phys + (p - 1)*span + off, false);
+            }
+            ov_loop = nullptr;
+            ov_coda = false;
+            s_prev = res_hc;
+        }
+
+        ggml_tensor * coda_in = res_hc;
+        if (loop->loop_cd_omega != 0.0f && T >= 2) {
+            // the controller repeats the final pass delta against a reference pass exit
+            ggml_tensor * ref_s = (loop->loop_cd_ref == "prev") ? s_pen : s_0;
+            const float eps = hparams.f_norm_rms_eps;
+            ggml_tensor * ext = ggml_add(ctx0, coda_in,
+                    ggml_scale(ctx0, ggml_sub(ctx0, coda_in, ref_s), loop->loop_cd_omega));
+            if (loop->loop_cd_rms_match) {
+                if (loop->loop_cd_rms_mode == "global") {
+                    ggml_tensor * mf = ggml_reshape_2d(ctx0, coda_in, n_embd*hc, coda_in->ne[2]);
+                    ggml_tensor * ex = ggml_reshape_2d(ctx0, ext,     n_embd*hc, ext->ne[2]);
+                    ex = ggml_mul(ctx0, ggml_rms_norm(ctx0, ex, eps), build_row_rms(mf, eps));
+                    ext = ggml_reshape_3d(ctx0, ex, n_embd, hc, coda_in->ne[2]);
+                } else {
+                    ext = ggml_mul(ctx0, ggml_rms_norm(ctx0, ext, eps), build_row_rms(coda_in, eps));
+                }
+            }
+            coda_in = ext;
+        }
+        res_hc = coda_in;
+
+        // the coda runs once on the final core exit, its lora overlays stay attached
+        for (int il = ce; il < (int) loop->n_phys; ++il) {
+            ov_loop = loop;
+            ov_pass = 0;
+            ov_coda = true;
+            run_layer(il, il == (int) loop->n_phys - 1);
+        }
+        ov_loop = nullptr;
+        ov_coda = false;
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
@@ -566,6 +644,112 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+// fp32 row RMS: sqrt(mean(x^2) + eps) per row of x[0], broadcast-ready as [1, ...]
+ggml_tensor * llama_model_qwen4exp::graph::build_row_rms(ggml_tensor * x, float eps) {
+    const int64_t n = x->ne[0];
+    ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n, 1), 1.0f);
+    ggml_tensor * sq = ggml_sqr(ctx0, x);
+    ggml_tensor * s  = ggml_mul_mat(ctx0, ones, ggml_reshape_2d(ctx0, sq, n, ggml_nelements(sq) / n));
+    s = ggml_reshape_3d(ctx0, s, 1, x->ne[1], x->ne[2]);
+    const float inv_n = 1.0f / (float) n;
+    return ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_scale(ctx0, s, inv_n), 1.0f, eps));
+}
+
+// the workspace-entry op: seed the pass state from the anchor and the previous core exit
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_entry(
+        const llama_model_qwen4exp_loop * loop, int p_idx, ggml_tensor * anchor, ggml_tensor * s_prev) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const int64_t nt = ggml_nelements(anchor) / (hparams.n_embd * hc);
+    const float  eps = hparams.f_norm_rms_eps;
+
+    ggml_tensor * rms_a = build_row_rms(anchor, eps);
+    ggml_tensor * ns = ggml_mul(ctx0, ggml_rms_norm(ctx0, s_prev, eps), loop->entry_norm_s);
+    ggml_tensor * na = ggml_mul(ctx0, ggml_rms_norm(ctx0, anchor,  eps), loop->entry_norm_a);
+
+    ggml_tensor * s_hat;
+    if (loop->s_hat_mode == "mul_ref_rms") {
+        s_hat = ggml_mul(ctx0, ns, rms_a);
+    } else {
+        s_hat = ggml_mul(ctx0, ggml_rms_norm(ctx0, ns, eps), rms_a);
+    }
+
+    ggml_tensor * cat = ggml_concat(ctx0,
+            ggml_reshape_2d(ctx0, ns, hc*n_embd, nt),
+            ggml_reshape_2d(ctx0, na, hc*n_embd, nt), 0);
+    ggml_tensor * delta = ggml_reshape_3d(ctx0,
+            ggml_mul_mat(ctx0, loop->entry_b, ggml_mul_mat(ctx0, loop->entry_a, cat)),
+            n_embd, hc, nt);
+    if (loop->delta_rms_match) {
+        delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), rms_a);
+    }
+
+    const auto & g = loop->pass_gates[p_idx];
+    ggml_tensor * out = ggml_add(ctx0, anchor,
+            ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), g.gs_tanh));
+    cb(out, "loop_entry_state", -2);
+    out = ggml_add(ctx0, out, ggml_mul(ctx0, delta, g.gm_eff));
+    cb(out, "loop_entry", -2);
+    return out;
+}
+
+// the cross-pass mixer: blend the previous core exit into the running stream
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_mixer(
+        const llama_model_qwen4exp_loop * loop, int p_idx, int lid, ggml_tensor * x, ggml_tensor * s_prev) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const int64_t nt = ggml_nelements(x) / (hparams.n_embd * hc);
+    const float  eps = hparams.f_norm_rms_eps;
+    const auto & mw = loop->mixers.at((uint32_t) lid);
+
+    ggml_tensor * u = ggml_mul(ctx0, ggml_rms_norm(ctx0, s_prev, eps), mw.norm);
+    ggml_tensor * delta = ggml_reshape_3d(ctx0,
+            ggml_mul_mat(ctx0, mw.mix_b, ggml_mul_mat(ctx0, mw.mix_a,
+                    ggml_reshape_2d(ctx0, u, hc*n_embd, nt))),
+            n_embd, hc, nt);
+    if (loop->delta_rms_match) {
+        delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), build_row_rms(x, eps));
+    }
+    ggml_tensor * out = ggml_add(ctx0,
+            ggml_mul(ctx0, x, mw.op_dk[p_idx]),
+            ggml_mul(ctx0, delta, mw.g_eff[p_idx]));
+    cb(out, "loop_mixer", lid);
+    return out;
+}
+
+// the activation-side overlay of one per-pass lora pair, or nullptr when absent
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_lora_delta(ggml_tensor * x, const char * module, int il) {
+    if (!ov_loop || ov_loop->loras.empty()) {
+        return nullptr;
+    }
+    const auto it = ov_loop->loras.find({ ov_loop->layer_phys(il), module });
+    if (it == ov_loop->loras.end()) {
+        return nullptr;
+    }
+    const auto & lr = it->second;
+    ggml_tensor * gate = lr.gate[ov_coda ? 0 : std::min<int>((int) ov_pass, (int) lr.gate.size() - 1)];
+    ggml_tensor * x2 = ggml_reshape_2d(ctx0, x, x->ne[0], ggml_nelements(x) / x->ne[0]);
+    ggml_tensor * h  = ggml_mul(ctx0, build_lora_mm(lr.a, x2), gate);
+    ggml_tensor * b  = lr.b;
+    if (lr.n_out != b->ne[1]) {
+        b = ggml_view_2d(ctx0, b, b->ne[0], lr.n_out, b->nb[1], ggml_element_size(b)*lr.row_off*b->ne[0]);
+    }
+    return build_lora_mm(b, h);
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::apply_loop_lora(
+        ggml_tensor * cur, ggml_tensor * x, const char * module, int il) {
+    if (!ov_loop || ov_loop->loras.empty()) {
+        return cur;
+    }
+    ggml_tensor * delta = build_loop_lora_delta(x, module, il);
+    if (!delta) {
+        return cur;
+    }
+    if (ggml_n_dims(cur) == 3) {
+        delta = ggml_reshape_3d(ctx0, delta, delta->ne[0], cur->ne[1], cur->ne[2]);
+    }
+    return ggml_add(ctx0, cur, delta);
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
@@ -671,6 +855,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     if (model.layers[il].wqkv_z) {
         // qkv and z read the same input: one matmul, then the qkv rows and the z rows
         ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+        if (ov_loop) {
+            ggml_tensor * dq = build_loop_lora_delta(input, "linear_attn.in_proj_qkv", il);
+            ggml_tensor * dz = build_loop_lora_delta(input, "linear_attn.in_proj_z", il);
+            if (dq || dz) {
+                GGML_ASSERT(dq && dz && "loop adapter: in_proj_qkv/in_proj_z must come together");
+                GGML_ASSERT(dq->ne[1] + dz->ne[1] == qkvz->ne[0] && "loop adapter: qkv/z lora row mismatch");
+                ggml_tensor * d = ggml_reshape_3d(ctx0, ggml_concat(ctx0, dq, dz, 0),
+                        qkvz->ne[0], qkvz->ne[1], qkvz->ne[2]);
+                qkvz = ggml_add(ctx0, qkvz, d);
+                cb(qkvz, "linear_attn_qkvz_lora", il);
+            }
+        }
         cb(qkvz, "linear_attn_qkvz", il);
 
         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
@@ -689,10 +885,12 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     }
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    qkv_mixed = apply_loop_lora(qkv_mixed, input, "linear_attn.in_proj_qkv", il);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    z = apply_loop_lora(z, input, "linear_attn.in_proj_z", il);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -1025,6 +1223,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+    Qcur_full = apply_loop_lora(Qcur_full, cur, "self_attn.q_proj", il);
     cb(Qcur_full, "Qcur_full", il);
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -1036,9 +1235,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur, "Qcur_normed", il);
 
     ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
+    Kcur = apply_loop_lora(Kcur, cur, "self_attn.k_proj", il);
     cb(Kcur, "Kcur", il);
 
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+    Vcur = apply_loop_lora(Vcur, cur, "self_attn.v_proj", il);
     cb(Vcur, "Vcur", il);
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -1089,6 +1290,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    cur = apply_loop_lora(cur, cur, "self_attn.o_proj", il);
     cb(cur, "attn_output", il);
 
     return cur;
@@ -1122,6 +1324,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     if (model.layers[il].ssm_beta_alpha_cat) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        if (ov_loop) {
+            ggml_tensor * db = build_loop_lora_delta(cur, "linear_attn.in_proj_b", il);
+            ggml_tensor * da = build_loop_lora_delta(cur, "linear_attn.in_proj_a", il);
+            if (db || da) {
+                GGML_ASSERT(db && da && "loop adapter: in_proj_b/in_proj_a must come together");
+                GGML_ASSERT(db->ne[1] + da->ne[1] == ba->ne[0] && "loop adapter: beta/alpha lora row mismatch");
+                ggml_tensor * d = ggml_reshape_3d(ctx0, ggml_concat(ctx0, db, da, 0),
+                        ba->ne[0], ba->ne[1], ba->ne[2]);
+                ba = ggml_add(ctx0, ba, d);
+                cb(ba, "beta_alpha_lora", il);
+            }
+        }
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
@@ -1130,9 +1344,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
     } else {
         beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+        beta = apply_loop_lora(beta, cur, "linear_attn.in_proj_b", il);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
 
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+        alpha = apply_loop_lora(alpha, cur, "linear_attn.in_proj_a", il);
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     }
     cb(beta, "beta", il);
@@ -1227,6 +1443,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = apply_loop_lora(cur, final_output, "linear_attn.out_proj", il);
     cb(cur, "linear_attn_out", il);
 
     cur = ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens * n_seqs);

@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_model_qwen4exp_loop;
 
 // available models
 enum llm_type {
@@ -933,6 +934,9 @@ struct llama_model {
     virtual int layer_physical(int il) const { return il; }
     // trunk layers the file stores, before a loop adds cache slots
     virtual uint32_t n_layer_stored() const { return hparams.n_layer(); }
+
+    // the looped qwen4exp recurrence, when this model carries one
+    virtual const struct llama_model_qwen4exp_loop * as_qwen4exp_loop() const { return nullptr; }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
