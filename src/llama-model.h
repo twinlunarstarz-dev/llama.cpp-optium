@@ -931,6 +931,8 @@ struct llama_model {
     // Weight placement uses physical blocks; graph and KV indices use execution layers.
     virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
     virtual int layer_physical(int il) const { return il; }
+    // trunk layers the file stores, before a loop adds cache slots
+    virtual uint32_t n_layer_stored() const { return hparams.n_layer(); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
