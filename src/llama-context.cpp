@@ -3130,11 +3130,12 @@ uint8_t * llama_context::copy_experts_info::stage_ensure(int i, size_t need, ggm
         stage_pinned_n[i] = 0;
     }
 
-    // off by default: measured neutral (pp 67.5 vs 70.5, tg 4.12 vs 3.94 over 4 arms
-    // each) because expert reads, not the upload leg, set the pace
+    // on by default: the looped graph runs ~86 CPU-MoE splits per token, where the
+    // upload leg sits on the critical path (the old "measured neutral" result was the
+    // stock regime with 4 splits per token). LLAMA_MOE_STAGE_PINNED=0 opts out
     static const bool pinned_ok = [] {
         const char * s = getenv("LLAMA_MOE_STAGE_PINNED");
-        return s != nullptr && atoi(s) != 0;
+        return s == nullptr || atoi(s) != 0;
     }();
 
     if (pinned_ok && backend != nullptr) {

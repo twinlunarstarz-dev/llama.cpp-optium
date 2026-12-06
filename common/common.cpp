@@ -1870,7 +1870,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     {
         size_t extra_reserve = 896ull * 1024ull * 1024ull;
         std::error_code ec;
-        if (!params.no_mmproj && params.mmproj_use_gpu && !params.mmproj.path.empty()) {
+        // with lazy loading the mmproj is read on demand and is not resident in
+        // VRAM for text chat, so do not charge its size against the reserve
+        if (params.lazy_mode == LLAMA_LAZY_MODE_OFF &&
+            !params.no_mmproj && params.mmproj_use_gpu && !params.mmproj.path.empty()) {
             const auto sz = std::filesystem::file_size(params.mmproj.path, ec);
             if (!ec && sz > 0) {
                 extra_reserve += (size_t) sz + 256ull * 1024ull * 1024ull;
