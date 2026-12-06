@@ -1789,6 +1789,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.pin_weights_resident = params.pin_weights_resident;
+    mparams.loop_adapter = params.loop_adapter.empty() ? nullptr : params.loop_adapter.c_str();
+    mparams.loop_start   = params.loop_start;
+    mparams.loop_end     = params.loop_end;
+    mparams.loop_passes  = params.loop_passes;
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;

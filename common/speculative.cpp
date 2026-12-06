@@ -2753,6 +2753,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
+    // the recurrent-depth core belongs to the target model, a draft never loops
+    result.loop_adapter.clear();
+    result.loop_start  = -1;
+    result.loop_end    = -1;
+    result.loop_passes = 1;
+
     if (has_draft) {
         // default to global devices value
         if (!params_spec.devices.empty()) {

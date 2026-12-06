@@ -368,6 +368,13 @@ extern "C" {
         const char * moe_hot;         // seed expert activation profile for tiered placement [EXPERIMENTAL]
 
         bool pin_weights_resident; // pin the model weights resident on their device under unified memory [EXPERIMENTAL]
+
+        // Looped (recurrent-depth) core, qwen4exp only. The layers [loop_start, loop_end) run loop_passes
+        // times; every pass reads the same weights and keeps its own KV and recurrent state.
+        const char * loop_adapter; // loop adapter GGUF sidecar, or NULL
+        int32_t loop_start;        // first core layer, negative = take it from the model metadata
+        int32_t loop_end;          // one past the last core layer
+        int32_t loop_passes;       // passes over the core, 1 = run the layers once
     };
 
     struct llama_sampler_seq_config {
