@@ -598,6 +598,23 @@ namespace GGUFMeta {
     // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
+        if (n > N_MAX) {
+            throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
+        }
+
+        // a valid KV override takes precedence over GGUF metadata whether the
+        // key is a scalar, a per-layer array, or absent entirely; the value
+        // broadcasts across all n slots
+        if (kv_overrides.find(key) != kv_overrides.end()) {
+            T value;
+            if (get_key(key, value, false)) {
+                for (uint32_t i = 0; i < n; i++) {
+                    result[i] = value;
+                }
+                return true;
+            }
+        }
+
         const int kid = gguf_find_key(metadata, key.c_str());
 
         if (kid < 0) {
@@ -605,10 +622,6 @@ namespace GGUFMeta {
                 throw std::runtime_error(format("key not found in model: %s", key.c_str()));
             }
             return false;
-        }
-
-        if (n > N_MAX) {
-            throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
         }
 
         if (gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
