@@ -351,6 +351,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_VLLM_DECISION2:
             return new llama_model_vllm_decision2(params);
         case LLM_ARCH_QWEN4EXP:
+            // the looped variant shares the stock loader unless a loop is asked for
+            if (params.loop_passes > 1 || params.loop_adapter != nullptr) {
+                return new llama_model_qwen4exp_loop(params);
+            }
             return new llama_model_qwen4exp(params);
         case LLM_ARCH_MISTRAL3:
             return new llama_model_mistral3(params);
@@ -1386,6 +1390,11 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
+    if ((params.loop_passes > 1 || params.loop_adapter != nullptr) && arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error(format("%s: --loop-start/--loop-end/--loop-passes/--loop-adapter are only supported by qwen4exp, not %s",
+                __func__, arch_name().c_str()));
+    }
+
     const gguf_context * ctx = ml.metadata;
 
     // get metadata as string
@@ -3664,6 +3673,10 @@ llama_model_params llama_model_default_params() {
         /*.moe_pin_decode              =*/ true,
         /*.moe_hot                       =*/ nullptr,
         /*.pin_weights_resident        =*/ false,
+        /*.loop_adapter                =*/ nullptr,
+        /*.loop_start                  =*/ -1,
+        /*.loop_end                    =*/ -1,
+        /*.loop_passes                 =*/ 1,
     };
 
     return result;

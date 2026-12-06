@@ -2844,6 +2844,37 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// Looped qwen4exp: the layers [core_start, core_end) run several times. Every pass after the
+// first is a cache slot that shares the physical weights; only the KV and the recurrent state
+// are per slot.
+struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+    llama_model_qwen4exp_loop(const struct llama_model_params & params) : llama_model_qwen4exp(params) {}
+    ~llama_model_qwen4exp_loop() override;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+
+    // the file stores the trunk plus the MTP block, the loop only adds cache slots
+    uint32_t n_layer_physical() const override { return n_phys + hparams.n_layer_nextn; }
+    uint32_t n_layer_stored() const override { return n_phys; }
+    int layer_phys(int il) const;
+    int layer_physical(int il) const override { return layer_phys(il); }
+
+    // the loop adapter sidecar, kept open for the graph
+    int      n_phys     = 0; // physical trunk layers
+    uint32_t core_start = 0;
+    uint32_t core_end   = 0;
+    uint32_t n_passes   = 1;
+    bool     has_loop   = false;
+
+    uint32_t n_slot_mtp = 0; // first cache slot of the MTP block
+
+    std::string adapter_path;
+    struct ggml_context * adapter_ctx = nullptr;
+    std::map<std::string, ggml_tensor *> adapter_tensors;
+};
+
 struct llama_model_qwen35moe : public llama_model_base {
     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
