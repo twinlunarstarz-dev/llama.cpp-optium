@@ -2424,6 +2424,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 (int) type_op, hparams.swiglu_clamp_exp[il]);
     }
     if (llama_moe_mailbox::enabled() && gate_up_exps != nullptr && moe_cache == nullptr &&
+            n_tokens <= llama_moe_mailbox::MAX_NTOK &&
             (loras == nullptr || loras->empty()) && hdmd == nullptr && !weight_before_ffn && post_exp_norm == nullptr &&
             gate_up_exps_b == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr &&
             up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr &&

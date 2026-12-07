@@ -18,6 +18,10 @@ struct layer_cfg {
     int           il      = -1;
 };
 
+// decode-batch capacity served by one mailbox slot; larger batches (prefill
+// ubatches, big draft verification) fall back to the classic graph path
+constexpr int32_t MAX_NTOK = 17;
+
 bool enabled();
 
 // Registers the layer on first sight (idempotent per gate_up tensor pointer).

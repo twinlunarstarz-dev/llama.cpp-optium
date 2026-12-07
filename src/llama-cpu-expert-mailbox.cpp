@@ -7,6 +7,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -18,7 +19,7 @@
 #include <vector>
 
 #define MOE_MBOX_MAX_SLOTS 128
-#define MOE_MBOX_TMAX 17
+#define MOE_MBOX_TMAX llama_moe_mailbox::MAX_NTOK
 
 namespace {
 
@@ -75,7 +76,7 @@ struct mbox_runtime {
     bool  worker_started  = false;
     std::map<const void *, mbox_entry *> by_key;
     std::vector<int> free_slots;
-    std::vector<mbox_entry *> entries;   // index == slot id
+    std::array<std::atomic<mbox_entry *>, MOE_MBOX_MAX_SLOTS> entries{};   // index == slot id
     ggml_backend_t cpu_backend = nullptr;
     std::atomic_bool stop{false};
     std::thread worker;
@@ -178,7 +179,8 @@ void mailbox_worker_loop() {
         bool did_any = false;
         const uint64_t t_start = mbox_now_ns();
 
-        for (mbox_entry * e : R.entries) {
+        for (size_t s_slot = 0; s_slot < MOE_MBOX_MAX_SLOTS; ++s_slot) {
+            mbox_entry * e = R.entries[s_slot].load(std::memory_order_acquire);
             if (e == nullptr || e->host == nullptr) {
                 continue;
             }
@@ -313,7 +315,7 @@ int acquire(const layer_cfg & cfg) {
 
     auto * e = new mbox_entry{ slot, cfg.gate_up, cfg.down, cfg.n_embd, k, host, g, {} };
     R.by_key[cfg.gate_up] = e;
-    R.entries.push_back(e);
+    R.entries[slot].store(e, std::memory_order_release);
 
     if (!R.worker_started) {
         R.worker = std::thread(mailbox_worker_loop);
@@ -337,10 +339,10 @@ void shutdown() {
         R.worker_started = false;
     }
 
-    for (auto * e : R.entries) {
+    for (size_t s = 0; s < MOE_MBOX_MAX_SLOTS; ++s) {
+        mbox_entry * e = R.entries[s].exchange(nullptr, std::memory_order_relaxed);
         delete e;
     }
-    R.entries.clear();
     R.by_key.clear();
 }
 
