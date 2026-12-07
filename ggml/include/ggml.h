@@ -610,6 +610,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_MOE_DISPATCH,
+        GGML_OP_MOE_COMBINE,
+
         GGML_OP_COUNT,
     };
 
@@ -1517,6 +1520,28 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // Async CPU-expert handoff (RustingStrata mailbox shape), CUDA-only emission.
+    // dispatch: a = activation [n_embd, 1, n_tok] f32, b = expert ids [k, n_tok] i32,
+    //           c = router weights [1, k, n_tok] f32; dst is a 1-element placeholder.
+    //           op_params[0] = layer slot. Writes payload to the pinned mailbox and
+    //           raises REQ with a monotonic per-slot ticket.
+    // combine:  a = dispatch dst (ordering edge only); dst = [n_embd, n_tok] f32 result.
+    //           Spins until the worker posted DONE for its ticket, then copies y back.
+    GGML_API struct ggml_tensor * ggml_moe_dispatch(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            int32_t               slot);
+
+    GGML_API struct ggml_tensor * ggml_moe_combine(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int64_t               n_embd,
+            int64_t               n_tok,
+            int32_t               slot,
+            int32_t               k);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

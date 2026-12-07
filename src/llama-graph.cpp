@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-cpu-expert-mailbox.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -2411,6 +2412,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part
     ggml_build_forward_expand(gf, cur);
+
+    // async CPU-expert mailbox (RustingStrata shape): hand ids/weights/activation
+    // to the pinned worker block and let a dedicated CPU thread run the expert
+    // tail while the GPU stream is free. Classic path when any precondition fails.
+    if (llama_moe_mailbox::enabled() && gate_up_exps != nullptr && moe_cache == nullptr &&
+            loras == nullptr && hdmd == nullptr && !weight_before_ffn && post_exp_norm == nullptr &&
+            gate_up_exps_b == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr &&
+            up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr &&
+            type_op == LLM_FFN_SILU && hparams.swiglu_clamp_exp[il] <= 1e-6f) {
+        const llama_moe_mailbox::layer_cfg mcfg{ gate_up_exps, down_exps, n_embd, n_expert_used, il };
+        const int mbox_slot = llama_moe_mailbox::acquire(mcfg);
+        if (mbox_slot >= 0) {
+            ggml_tensor * disp = ggml_moe_dispatch(ctx0, cur, selected_experts, weights, mbox_slot);
+            cb(disp, "moe_mbox_dispatch", il);
+            ggml_tensor * mbox_out = ggml_moe_combine(ctx0, disp, n_embd, n_tokens, mbox_slot, n_expert_used);
+            cb(mbox_out, "ffn_moe_out", il);
+            return mbox_out;
+        }
+    }
 
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);

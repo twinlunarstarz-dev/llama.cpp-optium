@@ -1150,9 +1150,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "MOE_DISPATCH",
+    "MOE_COMBINE",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1265,9 +1268,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "moe_dispatch(x,y,z)",
+    "moe_combine(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3477,6 +3483,50 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+// ggml_moe_dispatch / ggml_moe_combine
+
+struct ggml_tensor * ggml_moe_dispatch(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c,
+        int32_t               slot) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->ne[3] == 1);
+    GGML_ASSERT(b->type == GGML_TYPE_I32 && b->ne[2] == 1);
+    GGML_ASSERT(c->type == GGML_TYPE_F32);
+
+    const int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne, NULL, 0);
+
+    ggml_set_op_params_i32(result, 0, slot);
+
+    result->op     = GGML_OP_MOE_DISPATCH;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = c;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_combine(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int64_t               n_embd,
+        int64_t               n_tok,
+        int32_t               slot,
+        int32_t               k) {
+    const int64_t ne[GGML_MAX_DIMS] = { n_embd, n_tok, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne, NULL, 0);
+
+    ggml_set_op_params_i32(result, 0, slot);
+    ggml_set_op_params_i32(result, 1, k);
+
+    result->op     = GGML_OP_MOE_COMBINE;
+    result->src[0] = a;
 
     return result;
 }
