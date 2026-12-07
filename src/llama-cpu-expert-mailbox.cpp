@@ -52,9 +52,10 @@ uint64_t mbox_now_ns() {
 }
 
 struct mbox_executor {
-    ggml_context * ctx = nullptr;
-    ggml_cgraph  * gf  = nullptr;
-    ggml_tensor  * moe = nullptr;   // aggregated MoE output, arena-resident
+    ggml_context       * ctx  = nullptr;
+    ggml_cgraph        * gf   = nullptr;
+    ggml_tensor        * moe  = nullptr;   // aggregated MoE output, arena-resident
+    ggml_backend_sched_t sched = nullptr;  // dedicated; serialised by the worker thread
 };
 
 struct mbox_entry {
@@ -72,15 +73,14 @@ struct mbox_runtime {
     std::mutex mtx;
     bool  inited          = false;
     bool  worker_started  = false;
-    ggml_backend_sched_t  sched       = nullptr;
     std::map<const void *, mbox_entry *> by_key;
     std::vector<int> free_slots;
     std::vector<mbox_entry *> entries;   // index == slot id
     ggml_backend_t cpu_backend = nullptr;
     std::atomic_bool stop{false};
     std::thread worker;
-    uint64_t requests = 0;
-    uint64_t busy_ns  = 0;
+    std::atomic<uint64_t> requests{0};
+    std::atomic<uint64_t> busy_ns{0};
 };
 
 mbox_runtime & rt() {
@@ -88,13 +88,10 @@ mbox_runtime & rt() {
     return singleton;
 }
 
-bool buft_is_cpu(ggml_tensor * t) {
-    if (t == nullptr || t->buffer == nullptr || t->buffer->buft == nullptr) {
-        return false;
-    }
-    ggml_backend_buffer_type_t buft = t->buffer->buft;
-    const char * name = ggml_backend_buft_name(buft);
-    return name != nullptr && strcmp(name, "CPU") == 0;
+bool weight_is_host(ggml_tensor * t) {
+    // expert weights must live in plain host memory so the worker reads them
+    // without UVM faults; model tensors never land in pinned staging buffers
+    return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
 }
 
 // mirrors the tail of llm_graph_context::build_moe_ffn for the cache-miss
@@ -155,28 +152,20 @@ mbox_executor * build_executor(mbox_entry & e, int32_t ntok) {
         moe_out = ggml_cont(ctx, moe_out);
     }
 
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, moe_out);
-    ggml_graph_finalize_order(gf);
 
-    mbox_runtime & R = rt();
-    if (R.sched == nullptr) {
-        ggml_backend_t cpu_only = ggml_backend_cpu_init();
-        R.sched = ggml_backend_sched_new(&cpu_only, nullptr, 1, 512, true, false);
-        // NOTE: the extra backend handle stays alive inside the scheduler
-        if (R.sched == nullptr) {
-            fprintf(stderr, "moe mailbox: private scheduler init failed\n");
-            ggml_free(ctx);
-            return nullptr;
-        }
-    }
-    if (!ggml_backend_sched_alloc_splits(R.sched, gf)) {
-        fprintf(stderr, "moe mailbox: alloc_splits failed for ntok %d\n", ntok);
+    // one private single-CPU-backend scheduler per executor: shape-stable,
+    // allocation happens on the first graph_compute automatically
+    ggml_backend_t cpu_only = ggml_backend_cpu_init();
+    ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_only, nullptr, 1, 256, true, false);
+    if (sched == nullptr) {
+        fprintf(stderr, "moe mailbox: private scheduler init failed\n");
         ggml_free(ctx);
         return nullptr;
     }
 
-    auto * ex = new mbox_executor{ ctx, gf, moe_out };
+    auto * ex = new mbox_executor{ ctx, gf, moe_out, sched };
     e.execs[ntok] = ex;
     return ex;
 }
@@ -213,7 +202,7 @@ void mailbox_worker_loop() {
                 continue;
             }
 
-            if (ggml_backend_sched_graph_compute(R.sched, ex->gf) != GGML_STATUS_SUCCESS) {
+            if (ggml_backend_sched_graph_compute(ex->sched, ex->gf) != GGML_STATUS_SUCCESS) {
                 fprintf(stderr, "moe mailbox: graph compute failed on slot %d ntok %d\n", e->slot, nt);
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -253,25 +242,32 @@ bool enabled() {
 }
 
 int acquire(const layer_cfg & cfg) {
+    const bool dbg = getenv("LLAMA_MOE_MAILBOX") != nullptr && getenv("LLAMA_MOE_MBOX_DEBUG") != nullptr;
     if (!enabled()) {
         return -1;
     }
     if (cfg.gate_up == nullptr || cfg.down == nullptr || cfg.il < 0) {
+        if (dbg) { fprintf(stderr, "mbox rej: null cfg il=%d\n", cfg.il); }
         return -1;
     }
     if (cfg.gate_up->ne[0] != cfg.n_embd) {
+        if (dbg) { fprintf(stderr, "mbox rej: gup ne0=%lld n_embd=%lld\n", (long long) cfg.gate_up->ne[0], (long long) cfg.n_embd); }
         return -1;
     }
     if (cfg.gate_up->ne[1] % 2 != 0 || cfg.down->ne[0] != cfg.gate_up->ne[1] / 2) {
+        if (dbg) { fprintf(stderr, "mbox rej: geom gup=[%lld,%lld] down0=%lld\n", (long long) cfg.gate_up->ne[0], (long long) cfg.gate_up->ne[1], (long long) cfg.down->ne[0]); }
         return -1;
     }
     if (cfg.gate_up->type != cfg.down->type) {
+        if (dbg) { fprintf(stderr, "mbox rej: type mismatch %d vs %d\n", (int) cfg.gate_up->type, (int) cfg.down->type); }
         return -1;
     }
-    if (!buft_is_cpu(cfg.gate_up) || !buft_is_cpu(cfg.down)) {
+    if (!weight_is_host(cfg.gate_up) || !weight_is_host(cfg.down)) {
+        if (dbg) { fprintf(stderr, "mbox rej: weights not host-resident\n"); }
         return -1;
     }
     if (cfg.k <= 0 || cfg.k > MOE_MBOX_TMAX) {
+        if (dbg) { fprintf(stderr, "mbox rej: k=%d\n", (int) cfg.k); }
         return -1;
     }
 
@@ -340,10 +336,7 @@ void shutdown() {
         R.worker.join();
         R.worker_started = false;
     }
-    if (R.sched != nullptr) {
-        ggml_backend_sched_free(R.sched);
-        R.sched = nullptr;
-    }
+
     for (auto * e : R.entries) {
         delete e;
     }

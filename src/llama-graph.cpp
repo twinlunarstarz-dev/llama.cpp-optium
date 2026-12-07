@@ -2416,8 +2416,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // async CPU-expert mailbox (RustingStrata shape): hand ids/weights/activation
     // to the pinned worker block and let a dedicated CPU thread run the expert
     // tail while the GPU stream is free. Classic path when any precondition fails.
+    if (llama_moe_mailbox::enabled() && getenv("LLAMA_MOE_MBOX_DEBUG") != nullptr && il == 0) {
+        fprintf(stderr, "mbox dbg: gup=%p cache=%p loras=%p hdmd=%p wbf=%d pen=%p ups=%p gs=%p ds=%p gu_b=%p u_b=%p g_b=%p d_b=%p op=%d clamp=%g\n",
+                (void *) gate_up_exps, (void *) moe_cache, (void *) loras, (void *) hdmd, (int) weight_before_ffn,
+                (void *) post_exp_norm, (void *) up_exps_s, (void *) gate_exps_s, (void *) down_exps_s,
+                (void *) gate_up_exps_b, (void *) up_exps_b, (void *) gate_exps_b, (void *) down_exps_b,
+                (int) type_op, hparams.swiglu_clamp_exp[il]);
+    }
     if (llama_moe_mailbox::enabled() && gate_up_exps != nullptr && moe_cache == nullptr &&
-            loras == nullptr && hdmd == nullptr && !weight_before_ffn && post_exp_norm == nullptr &&
+            (loras == nullptr || loras->empty()) && hdmd == nullptr && !weight_before_ffn && post_exp_norm == nullptr &&
             gate_up_exps_b == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr &&
             up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr &&
             type_op == LLM_FFN_SILU && hparams.swiglu_clamp_exp[il] <= 1e-6f) {
