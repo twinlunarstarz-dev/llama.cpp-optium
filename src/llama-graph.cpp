@@ -2417,19 +2417,48 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // to the pinned worker block and let a dedicated CPU thread run the expert
     // tail while the GPU stream is free. Classic path when any precondition fails.
     if (llama_moe_mailbox::enabled() && getenv("LLAMA_MOE_MBOX_DEBUG") != nullptr && il == 0) {
-        fprintf(stderr, "mbox dbg: gup=%p cache=%p loras=%p hdmd=%p wbf=%d pen=%p ups=%p gs=%p ds=%p gu_b=%p u_b=%p g_b=%p d_b=%p op=%d clamp=%g\n",
+        fprintf(stderr, "mbox dbg: gup=%p cache=%p loras=%p hdmd=%p wbf=%d pen=%p ups=%p gs=%p ds=%p gu_b=%p u_b=%p g_b=%p d_b=%p op=%d clamp=%g uw=%p gw=%p dw=%p neu=%lld neu_il=%lld prec=%p\n",
                 (void *) gate_up_exps, (void *) moe_cache, (void *) loras, (void *) hdmd, (int) weight_before_ffn,
                 (void *) post_exp_norm, (void *) up_exps_s, (void *) gate_exps_s, (void *) down_exps_s,
                 (void *) gate_up_exps_b, (void *) up_exps_b, (void *) gate_exps_b, (void *) down_exps_b,
-                (int) type_op, hparams.swiglu_clamp_exp[il]);
+                (int) type_op, hparams.swiglu_clamp_exp[il],
+                (void *) up_exps, (void *) gate_exps, (void *) down_exps,
+                (long long) n_expert_used, (long long) hparams.n_expert_used(il), (const void *) prec_policy);
     }
-    if (llama_moe_mailbox::enabled() && gate_up_exps != nullptr && moe_cache == nullptr &&
+    // v2: accept the split expert shape (up+gate+down) that the served Qwen4
+    // conversions actually carry; the fused-only gate_up conjunct was the sole
+    // blocker that made every v1 evaluation nil. All other conjuncts unchanged.
+    const bool mbox_shape_ok = gate_up_exps != nullptr ||
+        (up_exps != nullptr && gate_exps != nullptr && down_exps != nullptr);
+    // a per-tensor activation-precision policy entry on any expert weight would
+    // change the replayed reduction; conservatively fall back to the classic path
+    bool mbox_prec_free = true;
+    if (mbox_shape_ok && prec_policy != nullptr) {
+        const ggml_tensor * mbox_ws[3] = {
+            gate_up_exps != nullptr ? gate_up_exps : up_exps, gate_up_exps, down_exps };
+        for (const ggml_tensor * w : mbox_ws) {
+            if (w != nullptr &&
+                    (prec_policy->prec_src1.count(w) != 0 || prec_policy->prec_acc.count(w) != 0)) {
+                mbox_prec_free = false;
+                break;
+            }
+        }
+    }
+    if (llama_moe_mailbox::enabled() && mbox_shape_ok && moe_cache == nullptr &&
             n_tokens <= llama_moe_mailbox::MAX_NTOK &&
             (loras == nullptr || loras->empty()) && hdmd == nullptr && !weight_before_ffn && post_exp_norm == nullptr &&
             gate_up_exps_b == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr &&
             up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr &&
-            type_op == LLM_FFN_SILU && hparams.swiglu_clamp_exp[il] <= 1e-6f) {
-        const llama_moe_mailbox::layer_cfg mcfg{ gate_up_exps, down_exps, n_embd, n_expert_used, il };
+            type_op == LLM_FFN_SILU && hparams.swiglu_clamp_exp[il] <= 1e-6f &&
+            (int64_t) n_expert_used == (int64_t) hparams.n_expert_used(il) && mbox_prec_free) {
+        llama_moe_mailbox::layer_cfg mcfg;
+        mcfg.gate_up = gate_up_exps;
+        mcfg.up      = gate_up_exps == nullptr ? up_exps   : nullptr;
+        mcfg.gate    = gate_up_exps == nullptr ? gate_exps : nullptr;
+        mcfg.down    = down_exps;
+        mcfg.n_embd  = n_embd;
+        mcfg.k       = (int32_t) n_expert_used;
+        mcfg.il      = il;
         const int mbox_slot = llama_moe_mailbox::acquire(mcfg);
         if (mbox_slot >= 0) {
             ggml_tensor * disp = ggml_moe_dispatch(ctx0, cur, selected_experts, weights, mbox_slot);
