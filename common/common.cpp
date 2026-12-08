@@ -1892,7 +1892,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
                 extra_reserve += (size_t) sz + 256ull * 1024ull * 1024ull;
             }
         }
-        if (!params.speculative.draft.mparams.path.empty()) {
+        // Under unified memory the draft sidecar lands in managed pages that can
+        // page out, so charging its file size against exclusive VRAM double-counts
+        // it (already resident at clamp time) and starves the MoE cache to 0 on
+        // small cards (measured: 1913.84 MiB draft vs 2069 MiB free -> avail 0).
+        // Waive the holdback under UVM, same treatment probe compute buffers got
+        // in llama-context.cpp; the LLAMA_MOE_CACHE_RESERVE_MIB env override
+        // remains as the explicit escape hatch either way.
+        const char * uvm_env = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
+        const bool   uvm     = uvm_env != nullptr &&
+            !(uvm_env[0] == '0' || uvm_env[0] == 'f' || uvm_env[0] == 'F' ||
+              uvm_env[0] == 'n' || uvm_env[0] == 'N');
+        if (!uvm && !params.speculative.draft.mparams.path.empty()) {
             const auto sz = std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
             if (!ec && sz > 0) {
                 extra_reserve += (size_t) sz + 384ull * 1024ull * 1024ull;
