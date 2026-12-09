@@ -34,6 +34,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 
+// async CPU-expert mailbox (RustingStrata shape): maps a host block so the CUDA
+// dispatch/combine kernels can read/write it zero-copy, for one layer slot.
+GGML_BACKEND_API bool ggml_cuda_moe_mailbox_set_slot(int32_t slot, void * host_base, int32_t k, int32_t ncap);
+
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);

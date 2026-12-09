@@ -3454,6 +3454,46 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// GGML_SPLIT_PROF: per-backend wall clock accounting of the split loop.
+struct ggml_sched_split_prof {
+    const char * name = nullptr;
+    int64_t n_splits  = 0;
+    int64_t n_nodes   = 0;
+    int64_t copy_us   = 0;
+    int64_t xfer_us   = 0;
+    int64_t n_inputs  = 0;
+    int64_t bytes     = 0;
+    int64_t submit_us = 0;
+    int64_t wait_us   = 0;
+    int64_t tail_us   = 0;
+    int64_t total_us  = 0;
+};
+
+static struct ggml_sched_split_prof g_split_prof[GGML_SCHED_MAX_BACKENDS];
+static int64_t g_split_prof_graphs = 0;
+static const char * g_split_prof_env = getenv("GGML_SPLIT_PROF");
+
+static void ggml_sched_split_prof_dump(void) {
+    if (g_split_prof_env == nullptr) {
+        return;
+    }
+    fprintf(stderr, "SPLIT_PROF cumulative graphs=%" PRId64 "\n", g_split_prof_graphs);
+    for (int i = 0; i < GGML_SCHED_MAX_BACKENDS; ++i) {
+        const struct ggml_sched_split_prof & p = g_split_prof[i];
+        if (p.n_splits == 0) {
+            continue;
+        }
+        fprintf(stderr,
+            "SPLIT_PROF backend=%s splits=%" PRId64 " nodes=%" PRId64
+            " copy_ms=%.1f xfer_ms=%.1f submit_ms=%.1f wait_ms=%.1f tail_ms=%.1f total_ms=%.1f\n",
+            p.name ? p.name : "?", p.n_splits, p.n_nodes,
+            p.copy_us / 1000.0, p.xfer_us / 1000.0, p.submit_us / 1000.0, p.wait_us / 1000.0,
+            p.tail_us / 1000.0, p.total_us / 1000.0);
+        fprintf(stderr, "SPLIT_PROF io backend=%s inputs=%" PRId64 " copy_mib=%.2f\n",
+            p.name ? p.name : "?", p.n_inputs, p.bytes / 1048576.0);
+    }
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -3479,6 +3519,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        const bool prof = g_split_prof_env != nullptr;
+        struct ggml_sched_split_prof * pst = prof ? &g_split_prof[split_backend_id] : nullptr;
+        const int64_t p_split0 = prof ? ggml_time_us() : 0;
 
         size_t split_transient_bytes = 0;
         bool split_has_transients = false;
@@ -3847,6 +3891,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t p_alloc_done = prof ? ggml_time_us() : 0;
+
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
@@ -4037,6 +4083,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                     } else if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
                         ggml_backend_synchronize(input_backend);
+                        if (prof) {
+                            pst->bytes += ggml_nbytes(input_cpy);
+                        }
                         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                         } else {
@@ -4047,6 +4096,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
         }
+
+        const int64_t p_xfer_done = prof ? ggml_time_us() : 0;
 
         if (split->has_prefetched_inputs) {
             ggml_backend_event_wait(split_backend, sched->prefetch_events[split_backend_id][split_id & 1]);
@@ -4120,6 +4171,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t p_submit_done = prof ? ggml_time_us() : 0;
+
         // With N executing asynchronously, allocate/admit N+1 only when spare
         // residency space is immediately available, then queue H2D on the
         // secondary backend stream. Different-GPU transitions are valid too.
@@ -4142,6 +4195,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             ggml_backend_sched_counter_add(sched, &metrics.compute_completion_wait_count, 1);
             ggml_backend_sched_counter_add(sched, &metrics.compute_completion_wait_us, ggml_backend_sched_elapsed_us(wait_start_us));
+            if (prof) {
+                pst->wait_us += ggml_backend_sched_elapsed_us(wait_start_us);
+            }
             compute_submitted = false;
         }
 
@@ -4166,6 +4222,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_compact_reset_input(split, input_id, true);
         }
 
+        if (prof) {
+            const int64_t p_end = ggml_time_us();
+            pst->name       = ggml_backend_name(split_backend);
+            pst->n_splits  += 1;
+            pst->n_inputs  += split->n_inputs;
+            pst->n_nodes   += split->graph.n_nodes;
+            pst->copy_us   += p_alloc_done - p_split0;
+            pst->xfer_us   += p_xfer_done - p_alloc_done;
+            pst->submit_us += p_submit_done - p_xfer_done;
+            pst->tail_us   += p_end - p_submit_done;
+            pst->total_us  += p_end - p_split0;
+        }
+    }
+
+    if (g_split_prof_env != nullptr) {
+        g_split_prof_graphs++;
+        if (g_split_prof_graphs % 64 == 0) {
+            ggml_sched_split_prof_dump();
+        }
     }
 
     if (sched->transient_count != 0 || sched->transient_bytes != 0) {

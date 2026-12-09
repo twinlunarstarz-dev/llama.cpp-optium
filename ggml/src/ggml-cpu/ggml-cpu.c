@@ -3133,6 +3133,28 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// GGML_CPU_OP_PROF: per-op wall time of the CPU graph loop, dump every 64 graphs.
+struct ggml_cpu_op_prof {
+    int64_t us;
+    int64_t n;
+};
+
+static struct ggml_cpu_op_prof g_cpu_op_prof[GGML_OP_COUNT];
+static int64_t g_cpu_prof_graphs = 0;
+static const char * g_cpu_prof_env = NULL;
+
+static void ggml_cpu_op_prof_dump(void) {
+    fprintf(stderr, "CPU_OP_PROF graphs=%" PRId64 "\n", g_cpu_prof_graphs);
+    for (int i = 0; i < GGML_OP_COUNT; i++) {
+        const struct ggml_cpu_op_prof * p = &g_cpu_op_prof[i];
+        if (p->n == 0) {
+            continue;
+        }
+        fprintf(stderr, "CPU_OP_PROF op=%s n=%" PRId64 " total_ms=%.1f avg_us=%.1f\n",
+                ggml_op_name((enum ggml_op) i), p->n, p->us / 1000.0, (double) p->us / p->n);
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3161,8 +3183,21 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    if (state->ith == 0) {
+        g_cpu_prof_env = getenv("GGML_CPU_OP_PROF");
+        if (g_cpu_prof_env != NULL) {
+            g_cpu_prof_graphs++;
+            if (g_cpu_prof_graphs % 64 == 0) {
+                ggml_cpu_op_prof_dump();
+            }
+        }
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
+
+        const bool node_prof = g_cpu_prof_env != NULL && state->ith == 0;
+        const int64_t node_t0 = node_prof ? ggml_time_us() : 0;
 
         if (ggml_op_is_empty(node->op)) {
             // skip NOPs
@@ -3190,6 +3225,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+
+        if (node_prof) {
+            g_cpu_op_prof[node->op].us += ggml_time_us() - node_t0;
+            g_cpu_op_prof[node->op].n  += 1;
         }
     }
 
