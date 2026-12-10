@@ -2,6 +2,7 @@
 
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
+#include <cuda_runtime.h>   // cudaHostUnregister on entry teardown (symmetric with set_slot's register fallback)
 #endif
 
 #include "ggml-backend.h"
@@ -20,6 +21,9 @@
 
 #define MOE_MBOX_MAX_SLOTS 128
 #define MOE_MBOX_TMAX llama_moe_mailbox::MAX_NTOK
+// M-2: bounded eviction work per acquire() call; each successful eviction recycles exactly
+// one slot, so pressure from distinct-k churn resolves in one attempt in practice
+#define MOE_MBOX_EVICT_ATTEMPTS 8
 
 namespace {
 
@@ -83,13 +87,19 @@ struct mbox_entry {
     int           slot      = -1;
     ggml_tensor  * gate_up  = nullptr;   // fused shape (null for split)
     ggml_tensor  * up       = nullptr;   // split shape
-    ggml_tensor  * gate     = nullptr;   // split shape
+    ggml_tensor  * gate     = nullptr;
     ggml_tensor  * down     = nullptr;
     int64_t       n_embd    = 0;
     int32_t       k         = 0;
     uint8_t      * host     = nullptr;
     mbox_geom     g{};
     std::map<int32_t, mbox_executor *> execs;
+    // M-2 (LRU eviction): the registry key this entry occupies, and its recency stamp
+    // (last acquire-hit or served request). Entries whose k differs from the incoming
+    // request are evicted least-recently-used first when the slot pool comes under
+    // pressure, so distinct-k lane churn can no longer exhaust the pool permanently.
+    std::pair<const void *, int32_t> reg_key{};
+    std::atomic<uint64_t> last_use_ns{0};
 };
 
 struct mbox_runtime {
@@ -107,6 +117,8 @@ struct mbox_runtime {
     std::atomic<uint64_t> requests{0};
     std::atomic<uint64_t> busy_ns{0};
     std::atomic<uint64_t> builds{0};
+    std::atomic<uint64_t> evictions{0};      // M-2: slots recycled through LRU eviction
+    std::atomic<uint64_t> evict_stalls{0};   // M-2: handshake rejections / no-victim fallbacks
     std::atomic<uint64_t> slot_req[MOE_MBOX_MAX_SLOTS]{};
     uint64_t             t_start_ns = 0;   // set by the worker thread at start
 };
@@ -114,6 +126,118 @@ struct mbox_runtime {
 mbox_runtime & rt() {
     static mbox_runtime singleton;
     return singleton;
+}
+
+// maps a freshly allocated host buffer into the CUDA-side slot table. Indirection seam:
+// production builds call into ggml-cuda; MOE_MBOX_UNIT_TEST builds (offline registry unit
+// test) stub the mapping so the LRU/eviction logic is testable without a GPU driver.
+static bool mbox_map_slot(int32_t slot, uint8_t * host, int32_t k, int32_t ncap) {
+#ifdef GGML_USE_CUDA
+    return ggml_cuda_moe_mailbox_set_slot(slot, host, k, ncap);
+#elif defined(MOE_MBOX_UNIT_TEST)
+    (void) slot; (void) host; (void) k; (void) ncap;
+    return true;
+#else
+    (void) slot; (void) host; (void) k; (void) ncap;
+    return false;
+#endif
+}
+
+// full teardown of one registry entry: executor caches first (they alias regions of the
+// host buffer), then the CUDA mapping, then the memory itself. Callers must hold R.mtx and
+// have already unlinked the entry from by_key/entries so no worker scan or graph build can
+// reference it anymore.
+static void mbox_free_entry_locked(mbox_entry * e) {
+    for (auto & kv : e->execs) {
+        mbox_executor * ex = kv.second;
+        if (ex != nullptr) {
+            if (ex->sched != nullptr) {
+                ggml_backend_sched_free(ex->sched);
+            }
+            if (ex->ctx != nullptr) {
+                ggml_free(ex->ctx);
+            }
+            delete ex;
+        }
+    }
+    e->execs.clear();
+#ifdef GGML_USE_CUDA
+    if (e->host != nullptr) {
+        // symmetric with the cudaHostRegister fallback inside set_slot; on systems where
+        // GetDevicePointer succeeded without an explicit register, Unregister fails
+        // harmlessly and the error is only worth a debug trace
+        const cudaError_t err = cudaHostUnregister(e->host);
+        if (err != cudaSuccess && getenv("LLAMA_MOE_MBOX_DEBUG") != nullptr) {
+            fprintf(stderr, "moe mailbox: unregister slot %d: %s\n", e->slot, cudaGetErrorString(err));
+        }
+    }
+#endif
+    free(e->host);
+    delete e;
+}
+
+// M-2: recycle one slot under pool pressure. Victim = least-recently-used registered entry
+// whose k differs from the incoming request's k (entries serving the current k are never
+// evicted - they would only be re-acquired at the next graph build). Protocol:
+//   1. unlink from by_key and publish entries[slot] = nullptr, so the worker stops picking
+//      new requests up for the slot;
+//   2. quiescence handshake: bracket the unlink with seq_cst fences and read slot_req twice;
+//      any service completion landing in between rejects the candidate (restored intact).
+//      Safety backbone: mailbox traffic only flows through graph builds on the serialized
+//      per-instance compute thread, and a combine kernel spins on its slot's done word until
+//      the CPU worker has served it - so by the time any acquire() runs, every earlier
+//      ubatch's round trip completed; the handshake catches residual bookkeeping lag;
+//   3. tear the entry down and push the slot id back onto the free list.
+// Returns false when no victim exists (registry full of the incoming k) or the handshake
+// rejected the candidate; the caller then keeps the classic-path fallback semantics.
+static bool mbox_evict_one_locked(mbox_runtime & R, int32_t want_k) {
+    const bool dbg = getenv("LLAMA_MOE_MAILBOX") != nullptr && getenv("LLAMA_MOE_MBOX_DEBUG") != nullptr;
+
+    mbox_entry * victim = nullptr;
+    uint64_t oldest = UINT64_MAX;
+    for (const auto & kv : R.by_key) {
+        mbox_entry * e = kv.second;
+        if (e == nullptr || e->k == want_k) {
+            continue;
+        }
+        const uint64_t lu = e->last_use_ns.load(std::memory_order_relaxed);
+        if (lu < oldest) {
+            oldest = lu;
+            victim = e;
+        }
+    }
+    if (victim == nullptr) {
+        R.evict_stalls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    const int32_t slot = victim->slot;
+    R.by_key.erase(victim->reg_key);
+    R.entries[slot].store(nullptr, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t req_a = R.slot_req[slot].load(std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t req_b = R.slot_req[slot].load(std::memory_order_seq_cst);
+    if (req_a != req_b) {
+        // the worker touched the slot between the two reads: put it back exactly as found
+        R.entries[slot].store(victim, std::memory_order_release);
+        R.by_key[victim->reg_key] = victim;
+        R.evict_stalls.fetch_add(1, std::memory_order_relaxed);
+        if (dbg) {
+            fprintf(stderr, "mbox evict: slot=%d k=%d rejected by quiescence handshake\n", slot, victim->k);
+        }
+        return false;
+    }
+
+    if (dbg) {
+        const double age_s = double(mbox_now_ns() - victim->last_use_ns.load(std::memory_order_relaxed)) / 1e9;
+        fprintf(stderr, "mbox evict: slot=%d k=%d last_use_age=%.3fs reason=pool-pressure want_k=%d\n",
+                slot, victim->k, age_s, want_k);
+    }
+    mbox_free_entry_locked(victim);
+    R.free_slots.push_back(slot);
+    R.evictions.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 bool weight_is_host(ggml_tensor * t) {
@@ -281,6 +405,7 @@ void mailbox_worker_loop() {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *done = r;
             last_seen[e->slot] = r;
+            e->last_use_ns.store(mbox_now_ns(), std::memory_order_relaxed);
             R.requests.fetch_add(1, std::memory_order_relaxed);
             R.slot_req[e->slot].fetch_add(1, std::memory_order_relaxed);
         }
@@ -411,23 +536,44 @@ int acquire(const layer_cfg & cfg) {
     auto & R = rt();
     std::lock_guard<std::mutex> lock(R.mtx);
 
+#if !defined(GGML_USE_CUDA) && !defined(MOE_MBOX_UNIT_TEST)
+    // the replay protocol is mapped through the CUDA backend slot table; production
+    // non-CUDA builds keep riding the classic path exclusively (unit-test builds stub
+    // the mapping via mbox_map_slot to exercise the registry logic offline)
+    return -1;
+#endif
+
     const auto reg_key = std::make_pair((const void *) key, cfg.k);
     auto existing = R.by_key.find(reg_key);
     if (existing != R.by_key.end()) {
+        existing->second->last_use_ns.store(mbox_now_ns(), std::memory_order_relaxed);
         return existing->second->slot;
     }
 
-#ifdef GGML_USE_CUDA
-    if (R.free_slots.empty()) {
-        fprintf(stderr, "moe mailbox: slot pool exhausted\n");
-        return -1;
-    }
-
+    // lazy free-list init MUST precede the pressure check below: checking first made every
+    // first-time registration fail with "slot pool exhausted" and left the list uninitialized
+    // forever (pre-existing since the v1 skeleton; found during the M-2 fix wave)
     if (!R.inited) {
         for (int s = MOE_MBOX_MAX_SLOTS - 1; s >= 0; --s) {
             R.free_slots.push_back(s);
         }
         R.inited = true;
+    }
+
+    // M-2 (QA finding): distinct-(ptr,k) churn must not be able to grow the registry into a
+    // permanent classic fallback. Under pool pressure, retire least-recently-used entries
+    // whose k differs from the incoming request's k; see mbox_evict_one_locked() for the
+    // quiescence protocol. When every registered entry carries the incoming k (legitimately
+    // full: >128 distinct layer pointers at one k), the classic path remains the correct
+    // fallback exactly as before.
+    for (int attempt = 0; R.free_slots.empty() && attempt < MOE_MBOX_EVICT_ATTEMPTS; ++attempt) {
+        if (!mbox_evict_one_locked(R, cfg.k)) {
+            break;
+        }
+    }
+    if (R.free_slots.empty()) {
+        fprintf(stderr, "moe mailbox: slot pool exhausted\n");
+        return -1;
     }
 
     const int32_t slot = R.free_slots.back();
@@ -442,7 +588,7 @@ int acquire(const layer_cfg & cfg) {
         R.free_slots.push_back(slot);
         return -1;
     }
-    if (!ggml_cuda_moe_mailbox_set_slot(slot, host, k, ncap)) {
+    if (!mbox_map_slot(slot, host, k, ncap)) {
         fprintf(stderr, "moe mailbox: set_slot(%d) failed; mailbox disabled\n", slot);
         free(host);
         R.free_slots.push_back(slot);
@@ -450,6 +596,8 @@ int acquire(const layer_cfg & cfg) {
     }
 
     auto * e = new mbox_entry{ slot, cfg.gate_up, cfg.up, cfg.gate, cfg.down, cfg.n_embd, k, host, g, {} };
+    e->reg_key       = reg_key;
+    e->last_use_ns.store(mbox_now_ns(), std::memory_order_relaxed);
     R.by_key[reg_key] = e;
     R.entries[slot].store(e, std::memory_order_release);
 
@@ -457,9 +605,6 @@ int acquire(const layer_cfg & cfg) {
         R.worker = std::thread(mailbox_worker_loop);
         R.worker_started = true;
     }
-#else
-    return -1;
-#endif
 
     fprintf(stderr, "moe mailbox: registered il=%d slot=%d shape=%s k=%d n_embd=%ld ncap=%ld stride=%zu KiB up=%p gate=%p down=%p\n",
             cfg.il, slot, fused ? "fused" : "split", k, (long) cfg.n_embd, (long) ncap, g.stride_bytes >> 10,
@@ -478,7 +623,9 @@ void shutdown() {
 
     for (size_t s = 0; s < MOE_MBOX_MAX_SLOTS; ++s) {
         mbox_entry * e = R.entries[s].exchange(nullptr, std::memory_order_relaxed);
-        delete e;
+        if (e != nullptr) {
+            mbox_free_entry_locked(e);   // releases executor caches + CUDA mappings too
+        }
     }
     R.by_key.clear();
 }

@@ -114,34 +114,59 @@ void server_queue::pop_deferred_task(int id_slot) {
                 queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
                 queue_tasks_deferred.pop_front();
             }
-        } else if (!moe_hold_for_aging_locked()) {
-            // 1. task pinned to the released slot, if it passes the k-lane gate
-            bool found = false;
-            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                if (it->id_slot == id_slot && moe_task_promotable_locked(*it)) {
-                    QUE_INF("pop deferred task (use slot %d), id_task = %d, moe_k = %d\n", id_slot, it->id, it->moe_k_effective);
-                    queue_tasks.emplace_front(std::move(*it));
-                    queue_tasks_deferred.erase(it);
-                    found = true;
-                    break;
-                }
+        } else {
+            // True aging admission (QA MAJOR-1 fix): an aged minority-k waiter is force-admitted
+            // at the next SAFE boundary - a release boundary at which the lane is idle, i.e. no
+            // runner of any k exists anymore. Never mid-decode: running tasks always run to
+            // completion and mixed-k lanes stay structurally impossible (requirement 2). The
+            // matching gate-side block in process_new_tasks() keeps same-k arrivals from
+            // refilling the lane behind the waiter's back, so the idle boundary is reached
+            // within bounded drain even under unbroken saturation (Q2: minority k cannot starve).
+            auto aged = moe_worst_aged_waiter_locked();
+            bool promoted = false;
+            if (aged != queue_tasks_deferred.end() && moe_running_by_k.empty()) {
+                const int64_t waited_ms = ggml_time_ms() - aged->t_enqueued_ms;
+                QUE_INF("moe aging force-admit, id_task = %d, moe_k = %d, waited = %lld ms\n",
+                        aged->id, aged->moe_k_effective, (long long) waited_ms);
+                moe_promoted_waited_ms = std::max(moe_promoted_waited_ms, waited_ms);
+                moe_n_age_promotions++;
+                queue_tasks.emplace_front(std::move(*aged));
+                queue_tasks_deferred.erase(aged);
+                promoted = true;
             }
-            // 2. otherwise the oldest-enqueued promotable task (FIFO; waiting feeds aging)
-            if (!found) {
-                auto best = queue_tasks_deferred.end();
+            // 1. task pinned to the released slot, if it passes the k-lane gate
+            if (!promoted) {
+                bool found = false;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                    if (!moe_task_promotable_locked(*it)) {
-                        continue;
-                    }
-                    if (best == queue_tasks_deferred.end() || it->t_enqueued_ms < best->t_enqueued_ms) {
-                        best = it;
+                    if (it->id_slot == id_slot && moe_task_promotable_locked(*it)) {
+                        const int64_t waited_ms = ggml_time_ms() - it->t_enqueued_ms;
+                        QUE_INF("pop deferred task (use slot %d), id_task = %d, moe_k = %d, waited = %lld ms\n",
+                                id_slot, it->id, it->moe_k_effective, (long long) waited_ms);
+                        moe_promoted_waited_ms = std::max(moe_promoted_waited_ms, waited_ms);
+                        queue_tasks.emplace_front(std::move(*it));
+                        queue_tasks_deferred.erase(it);
+                        found = true;
+                        break;
                     }
                 }
-                if (best != queue_tasks_deferred.end()) {
-                    const int64_t waited_ms = ggml_time_ms() - best->t_enqueued_ms;
-                    QUE_INF("pop deferred task, id_task = %d, moe_k = %d, waited = %lld ms\n", best->id, best->moe_k_effective, (long long) waited_ms);
-                    queue_tasks.emplace_front(std::move(*best));
-                    queue_tasks_deferred.erase(best);
+                // 2. otherwise the oldest-enqueued promotable task (FIFO; waiting feeds aging)
+                if (!found) {
+                    auto best = queue_tasks_deferred.end();
+                    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                        if (!moe_task_promotable_locked(*it)) {
+                            continue;
+                        }
+                        if (best == queue_tasks_deferred.end() || it->t_enqueued_ms < best->t_enqueued_ms) {
+                            best = it;
+                        }
+                    }
+                    if (best != queue_tasks_deferred.end()) {
+                        const int64_t waited_ms = ggml_time_ms() - best->t_enqueued_ms;
+                        QUE_INF("pop deferred task, id_task = %d, moe_k = %d, waited = %lld ms\n", best->id, best->moe_k_effective, (long long) waited_ms);
+                        moe_promoted_waited_ms = std::max(moe_promoted_waited_ms, waited_ms);
+                        queue_tasks.emplace_front(std::move(*best));
+                        queue_tasks_deferred.erase(best);
+                    }
                 }
             }
         }
@@ -163,6 +188,10 @@ void server_queue::moe_note_launch(int32_t k) {
         for (const auto & t : queue_tasks_deferred) {
             max_waited_ms = std::max(max_waited_ms, now - t.t_enqueued_ms);
         }
+        // M-4a: the served waiter already left queue_tasks_deferred when pop_deferred_task
+        // moved it; fold in the waited-ms it carried so the switch line reports the task
+        // actually being served instead of ~0 ms.
+        max_waited_ms = std::max(max_waited_ms, moe_promoted_waited_ms);
         moe_active_k      = k;
         moe_lane_since_ms = now;
         moe_n_switches++;
@@ -172,6 +201,9 @@ void server_queue::moe_note_launch(int32_t k) {
         QUE_WRN("moe lane anomaly: launching k = %d while lane k = %d is busy\n", k, moe_active_k);
     }
     moe_running_by_k[k]++;
+    // the carried value pertains to launches up to now; a later lane switch must not report
+    // waits of tasks that have already been served in the meantime
+    moe_promoted_waited_ms = -1;
 }
 
 void server_queue::moe_note_release(int32_t k) {
@@ -226,18 +258,26 @@ bool server_queue::moe_task_promotable_locked(const server_task & task) const {
     return moe_running_by_k.count(k) != 0;
 }
 
-bool server_queue::moe_hold_for_aging_locked() const {
-    if (moe_running_by_k.empty()) {
-        return false;
-    }
+std::deque<server_task>::iterator server_queue::moe_worst_aged_waiter_locked() {
     const int64_t now = ggml_time_ms();
     const int64_t thr = moe_age_threshold();
-    for (const auto & t : queue_tasks_deferred) {
-        if (t.moe_k_effective > 0 && moe_running_by_k.count(t.moe_k_effective) == 0 && now - t.t_enqueued_ms >= thr) {
-            return true;
+    std::deque<server_task>::iterator worst = queue_tasks_deferred.end();
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+        if (it->moe_k_effective <= 0) {
+            continue; // non-participants neither age nor block
+        }
+        if (moe_running_by_k.count(it->moe_k_effective) != 0) {
+            continue; // its k is running: waiting normally, not starving
+        }
+        if (now - it->t_enqueued_ms < thr) {
+            continue; // not aged yet
+        }
+        // worst waiter = longest wait (earliest enqueue); deque order breaks exact ties
+        if (worst == queue_tasks_deferred.end() || it->t_enqueued_ms < worst->t_enqueued_ms) {
+            worst = it;
         }
     }
-    return false;
+    return worst;
 }
 
 json server_queue::moe_stats_json() {
@@ -267,6 +307,7 @@ json server_queue::moe_stats_json() {
         {"queue_depth_by_k", depth},
         {"n_switches",      moe_n_switches},
         {"n_defers_k",      moe_n_defers_k},
+        {"n_age_promotions", moe_n_age_promotions},
         {"max_waited_ms",   max_waited_ms},
         {"age_switch_ms",   moe_age_threshold()},
     };
@@ -319,9 +360,21 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         // their turn instead of sharing the context with a different routing width.
         if (task.moe_k_effective > 0) {
             moe_lanes_seen = true;
-            if (!moe_task_promotable_locked(task)) {
+            // True aging admission (QA MAJOR-1 fix), gate half: while an aged minority-k
+            // waiter exists, a busy lane must NOT swallow further tasks whose k is already
+            // running - those would bypass the deferred list forever and starve the waiter
+            // under unbroken saturation. They queue behind the waiter instead, so the lane
+            // drains and the waiter is force-admitted at the next idle boundary. Latency
+            // bound from the moment the waiter crosses the threshold: the drain of work
+            // already admitted (no preemption) plus scheduling granularity.
+            const bool blocked_by_aging =
+                !moe_running_by_k.empty() &&
+                moe_running_by_k.count(task.moe_k_effective) != 0 &&
+                moe_worst_aged_waiter_locked() != queue_tasks_deferred.end();
+            if (blocked_by_aging || !moe_task_promotable_locked(task)) {
                 moe_n_defers_k++;
-                QUE_DBG("moe k-lane busy (active = %d), defer task %d (k = %d)\n", moe_active_k, task.id, task.moe_k_effective);
+                QUE_DBG("moe k-lane busy (active = %d%s), defer task %d (k = %d)\n",
+                        moe_active_k, blocked_by_aging ? ", aging block" : "", task.id, task.moe_k_effective);
                 queue_tasks_deferred.push_back(std::move(task));
                 continue;
             }

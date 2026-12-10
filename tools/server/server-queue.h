@@ -42,7 +42,12 @@ private:
     std::map<int32_t, int> moe_running_by_k;       // running participant count per k
     uint64_t moe_n_switches   = 0;
     uint64_t moe_n_defers_k   = 0;
+    uint64_t moe_n_age_promotions = 0;             // force-admissions caused by aging (MAJOR-1 fix)
     int64_t  moe_age_switch_ms = -1;               // <0: resolve env/default lazily
+    // M-4a: pop_deferred_task removes the promoted task from queue_tasks_deferred before
+    // moe_note_launch() can scan it, so the waited-ms of the task actually being served is
+    // carried here and folded into the lane-switch log (consumed on the next launch).
+    int64_t  moe_promoted_waited_ms = -1;          // -1: nothing carried
 
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
@@ -172,7 +177,11 @@ private:
 
     // callers must hold mutex_tasks
     bool moe_task_promotable_locked(const server_task & task) const;
-    bool moe_hold_for_aging_locked() const;
+    // worst (longest-waiting) deferred task that aged past the threshold while its k stayed
+    // unlaunched; end() when none exists. Feeds both halves of true aging admission:
+    // the gate block (saturated lanes stop swallowing same-k arrivals) and the force-admit
+    // at the lane-idle boundary. No mid-decode preemption ever happens: only admissions change.
+    std::deque<server_task>::iterator moe_worst_aged_waiter_locked();
     int64_t moe_age_threshold() const;
 
     // process all pending tasks in the queue

@@ -34,6 +34,9 @@ bool enabled();
 // Registers the layer on first sight (idempotent per registry key: the routing
 // tensor pointer AND k). A layer previously registered with a different k gets its
 // own slot instead of reusing one sized for the wrong expert count.
+// Under slot-pool pressure the registry recycles least-recently-used entries whose
+// k differs from this request's k (quiescence-checked retirement), so distinct-k
+// lane churn cannot exhaust the pool into permanent classic fallback.
 // Returns the slot index, or -1 when the mailbox path cannot serve this layer.
 int acquire(const layer_cfg & cfg);
 
