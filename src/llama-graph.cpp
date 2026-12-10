@@ -2661,11 +2661,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     assert(n_expert_used > 0);
 
     // order the views before the adds
-    // Use per-layer n_expert_used to bound the graph even during warmup (avoids
-    // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
-    // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+    // `experts` carries exactly one slice per routed expert at the EFFECTIVE width
+    // `n_expert_used`, which a runtime kv_overrides.expert_used_count override may
+    // have changed from the load-time value. Slicing/aggregating by
+    // hparams.n_expert_used(il) instead reads out-of-bounds views when the override
+    // lowers k and silently drops expert contributions when it raises k, so the
+    // aggregation must bound over the parameter. During warmup the graph
+    // intentionally exercises the full expert width; clip the add chain to the
+    // per-layer load-time width there to avoid the large-add-nodes issue for
+    // uniform arches (warmup outputs are discarded).
+    // ref: https://github.com/ggml-org/llama.cpp/pull/14753
+    uint32_t n_expert_used_agg = (uint32_t) n_expert_used;
+    if (cparams.warmup) {
+        n_expert_used_agg = std::min(n_expert_used_agg, hparams.n_expert_used(il));
+    }
+    for (uint32_t i = 0; i < n_expert_used_agg; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
         ggml_build_forward_expand(gf, cur_experts[i]);
@@ -2674,13 +2684,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // aggregate experts
     ggml_tensor * moe_out = cur_experts[0];
 
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+    for (uint32_t i = 1; i < n_expert_used_agg; ++i) {
         moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
 
         ggml_build_forward_expand(gf, moe_out);
     }
 
-    if (n_expert_used_il == 1) {
+    if (n_expert_used_agg == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
     }
