@@ -21,6 +21,10 @@
 
 This repository tracks upstream [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) and adds experimental functionality for large-model inference on memory-constrained, heterogeneous systems. Upstream behavior remains the default unless a fork-specific option is enabled.
 
+### Optium fork extensions
+
+The complete, citation-backed inventory of fork modifications vs upstream — build/deploy differences, every custom CLI flag, environment variable, public C API addition, server extension (the `kv_overrides.expert_used_count` envelope, MoE k-lane scheduling, the `/health` `moe` block), performance subsystems and their default states, and known limitations — is documented in **[docs/OPTIUM-FORK.md](docs/OPTIUM-FORK.md)**. Headlines not covered below: per-request dynamic MoE expert count (dyn-k), the env-gated CPU-expert mailbox (default OFF), tiered MoE placement, qwen4exp looped-core execution, and router VRAM admission.
+
 ### Additional functionality
 
 - **Sequential storage-backed loading** - inspired by [AirLLM](https://github.com/lyogavin/airllm)'s layer-wise inference for models larger than accelerator memory, then extended with heterogeneous MoE serving techniques from [FlashML FreeToken](https://github.com/FlashML-org/FreeToken). `--sequential` / `--sequential-load` streams model weights through bounded host and per-device windows so a model does not need to fit in aggregate RAM and VRAM. The implementation supports mmap and direct-I/O source tiers, multi-GPU routing, automatic fitting, split-scoped allocation, and overlapped CUDA transfer/compute where supported. See [the architecture document](docs/architecture-sequential-loading-v2.md), [FreeToken integration notes](integration/FREETOKEN_STACK.md), and [general integration notes](integration/README.md).
