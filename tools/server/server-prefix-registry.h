@@ -85,6 +85,26 @@ struct stats {
     size_t   blobs          = 0;
 };
 
+// POD mirror of common_prompt_checkpoint (llama-free): carries each context
+// checkpoint's serialized memory fragments verbatim, exactly like the legacy
+// prompt cache stashes the whole server_prompt record. A published blob must
+// reproduce the end state of a fresh prefill - checkpoint set included - so
+// long prompts (> checkpoint_min_step tokens) stay publishable.
+struct checkpoint_snapshot {
+    int64_t              n_tokens  = 0;
+    int32_t              id_task   = -1;
+    int64_t              pos_min   = 0;  // llama_pos == int64_t
+    int64_t              pos_max   = 0;
+    std::vector<uint8_t> data_tgt;
+    std::vector<uint8_t> data_dft;
+    std::vector<uint8_t> data_spec;
+
+    size_t size() const {
+        return sizeof(n_tokens) + sizeof(id_task) + sizeof(pos_min) + sizeof(pos_max)
+             + data_tgt.size() + data_dft.size() + data_spec.size();
+    }
+};
+
 class registry {
 public:
     struct blob {
@@ -95,8 +115,13 @@ public:
         std::vector<std::array<uint8_t, 32>> block_hashes; // full blocks only, chain order
         std::vector<uint8_t> main_state;    // serialized KV state bytes (target ctx)
         std::vector<uint8_t> drft_state;    // serialized KV state bytes (draft ctx, may be empty)
+        std::vector<checkpoint_snapshot> ckpts; // context checkpoints carried verbatim (may be empty)
         uint64_t touch_seq = 0;             // recency marker (higher = more recent)
-        size_t   nbytes() const { return main_state.size() + drft_state.size() + tokens_all.size() * sizeof(int32_t); }
+        size_t   nbytes() const {
+            size_t ck = 0;
+            for (const auto & c : ckpts) { ck += c.size(); }
+            return main_state.size() + drft_state.size() + tokens_all.size() * sizeof(int32_t) + ck;
+        }
     };
 
     void init(const base_key & key, const config & cfg);
@@ -124,7 +149,7 @@ public:
     // other_cache_bytes counts host-RAM usage of sibling caches sharing the same envelope.
     bool publish(std::vector<int32_t> tokens, int32_t k_tag,
                  std::vector<uint8_t> main_state, std::vector<uint8_t> drft_state,
-                 size_t other_cache_bytes);
+                 size_t other_cache_bytes, std::vector<checkpoint_snapshot> ckpts = {});
 
     // Restore accounting (called by the server context after attempting the state restore).
     void note_restore_success(uint64_t reuse_tokens) {

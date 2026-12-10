@@ -3038,7 +3038,21 @@ private:
         // the legacy cache load, so reuse semantics inherit its production guarantees.
         slot.prompt.tokens = server_tokens(
                 std::vector<llama_token>(blob->tokens_all.begin(), blob->tokens_all.end()), false);
-        slot.prompt.checkpoints.clear(); // published prompts never carry checkpoints (publish gate)
+        // Reinstate the checkpoint set exactly as published (copies: the blob
+        // stays intact for future restores). Mirrors how the legacy cache moves
+        // the whole server_prompt record, checkpoints included, between slots.
+        slot.prompt.checkpoints.clear();
+        for (const auto & cs : blob->ckpts) {
+            common_prompt_checkpoint c;
+            c.n_tokens  = cs.n_tokens;
+            c.id_task   = cs.id_task;
+            c.pos_min   = cs.pos_min;
+            c.pos_max   = cs.pos_max;
+            c.data_tgt  = cs.data_tgt;
+            c.data_dft  = cs.data_dft;
+            c.data_spec = cs.data_spec;
+            slot.prompt.checkpoints.push_back(c);
+        }
 
         apc_registry.note_restore_success(res.reuse_tokens);
         SLT_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
@@ -3049,20 +3063,28 @@ private:
     // yet). Bytes are copied out; the registry owns them afterwards. Any failure here only
     // forgoes future reuse; it never affects the current request's correctness.
     void apc_publish_prefix(server_slot & slot) {
-        // v1 gates (ADR sec. 5): plain-text COMPLETION/INFILL only; no media; no checkpoints;
-        // no LoRA/aLoRA influence on the slot.
+        // v1 gates (ADR sec. 5): plain-text COMPLETION/INFILL only; no media;
+        // no LoRA/aLoRA influence on the slot. Context checkpoints ARE carried
+        // (see below): long prompts (> checkpoint_min_step tokens) grow context
+        // checkpoints during prefill, and a hit must reproduce exactly what a
+        // fresh prefill computes - checkpoint set included. The legacy prompt
+        // cache does the same by stashing the whole server_prompt record.
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
+            SLT_DBG(slot, "apc: publish skipped, task type %d\n", (int) slot.task->type);
             return;
         }
-        if (slot.prompt.tokens.has_mtmd || !slot.prompt.checkpoints.empty()) {
+        if (slot.prompt.tokens.has_mtmd) {
+            SLT_DBG(slot, "%s", "apc: publish skipped, multimodal prompt\n");
             return;
         }
         if (!slot.lora.empty() || !slot.task->params.lora.empty() || slot.alora_invocation_start >= 0) {
+            SLT_DBG(slot, "%s", "apc: publish skipped, lora/aLoRA active\n");
             return;
         }
 
         const llama_tokens & toks = slot.prompt.tokens.get_tokens();
         if (toks.size() < size_t(apc_registry.block_size())) {
+            SLT_DBG(slot, "apc: publish skipped, %zu tokens < block size %d\n", toks.size(), apc_registry.block_size());
             return; // sub-block prompts are not publishable
         }
 
@@ -3070,6 +3092,7 @@ private:
         const int32_t k_tag = slot.moe_k_current;
 
         if (apc_registry.would_duplicate(key_toks.data(), key_toks.size(), k_tag)) {
+            SLT_DBG(slot, "%s", "apc: publish skipped, identical content already resident\n");
             return; // identical content already resident: skip the expensive snapshot
         }
 
@@ -3092,8 +3115,25 @@ private:
             }
         }
 
+        // Carry the checkpoint set verbatim (copy: the live slot keeps its own
+        // records for the remainder of this generation). Legacy prompt cache
+        // copies them into the cached record the same way.
+        std::vector<apc::checkpoint_snapshot> ckpt_snaps;
+        ckpt_snaps.reserve(slot.prompt.checkpoints.size());
+        for (const auto & c : slot.prompt.checkpoints) {
+            apc::checkpoint_snapshot cs;
+            cs.n_tokens  = c.n_tokens;
+            cs.id_task   = c.id_task;
+            cs.pos_min   = c.pos_min;
+            cs.pos_max   = c.pos_max;
+            cs.data_tgt  = c.data_tgt;
+            cs.data_dft  = c.data_dft;
+            cs.data_spec = c.data_spec;
+            ckpt_snaps.push_back(std::move(cs));
+        }
+
         const size_t other = prompt_cache ? prompt_cache->size() : 0; // joint --cache-ram accounting
-        apc_registry.publish(std::move(key_toks), k_tag, std::move(main_buf), std::move(drft_buf), other);
+        apc_registry.publish(std::move(key_toks), k_tag, std::move(main_buf), std::move(drft_buf), other, std::move(ckpt_snaps));
     }
 
 public:

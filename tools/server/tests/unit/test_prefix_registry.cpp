@@ -266,6 +266,32 @@ int main() {
         CHECK(!r8.lookup(toks.data(), toks.size(), 8).hit, "disabled: lookup misses");
     }
 
+    // ---------- 12. context checkpoints are carried verbatim ----------
+    {
+        registry r9;
+        r9.init(make_key(11), config{B, 0});
+        std::vector<checkpoint_snapshot> ckpts(2);
+        ckpts[0].n_tokens = 512; ckpts[0].id_task = 3; ckpts[0].pos_min = 0; ckpts[0].pos_max = 511;
+        ckpts[0].data_tgt.assign(64, 0xAB);
+        ckpts[1].n_tokens = 1024; ckpts[1].data_dft.assign(32, 0xCD); ckpts[1].data_spec.assign(16, 0xEF);
+        const size_t main_bytes = 4000;
+        CHECK(r9.publish(toks, 8, fake_state(main_bytes), {}, 0, std::move(ckpts)), "publish with checkpoints");
+        auto res = r9.lookup(toks.data(), toks.size(), 8);
+        CHECK(res.hit && res.reuse_tokens == int(toks.size() / B) * B, "hit after ckpt publish");
+        const registry::blob * b = r9.get_state(res.blob_id);
+        CHECK(b != nullptr, "blob retrievable");
+        if (b) {
+            CHECK(b->ckpts.size() == 2, "both checkpoints carried, got %zu", b->ckpts.size());
+            CHECK(b->ckpts.size() > 0 && b->ckpts[0].data_tgt.size() == 64 && b->ckpts[0].data_tgt[0] == 0xAB, "ckpt0 bytes verbatim");
+            CHECK(b->ckpts.size() > 1 && b->ckpts[1].data_dft.size() == 32 && b->ckpts[1].data_dft[31] == 0xCD, "ckpt1 draft bytes verbatim");
+            CHECK(b->ckpts.size() > 1 && b->ckpts[1].data_spec.size() == 16, "ckpt1 spec bytes verbatim");
+            // nbytes must account for checkpoint payloads (RAM envelope fidelity)
+            const size_t expect = main_bytes + toks.size() * sizeof(int32_t)
+                                + (64 + 32 + 16) + 2 * (sizeof(int64_t) + sizeof(int32_t) + 2 * sizeof(int64_t));
+            CHECK(b->nbytes() == expect, "nbytes includes ckpt bytes, got %zu want %zu", b->nbytes(), expect);
+        }
+    }
+
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

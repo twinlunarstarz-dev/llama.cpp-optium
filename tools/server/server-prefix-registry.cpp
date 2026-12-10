@@ -184,7 +184,7 @@ lookup_result registry::lookup(const int32_t * tokens, size_t n, int32_t k_req) 
 
 bool registry::publish(std::vector<int32_t> tokens, int32_t k_tag,
                        std::vector<uint8_t> main_state, std::vector<uint8_t> drft_state,
-                       size_t other_cache_bytes) {
+                       size_t other_cache_bytes, std::vector<checkpoint_snapshot> ckpts) {
     if (!enabled_) {
         return false;
     }
@@ -207,6 +207,7 @@ bool registry::publish(std::vector<int32_t> tokens, int32_t k_tag,
     nb->tokens_all = std::move(tokens);
     nb->main_state = std::move(main_state);
     nb->drft_state = std::move(drft_state);
+    nb->ckpts      = std::move(ckpts);
 
     const auto extras = serialize_extras(base_, k_tag);
     const size_t B = (size_t) block_size_;
