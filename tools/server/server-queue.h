@@ -192,6 +192,9 @@ private:
     // interleave mode: move the worst aged foreign-k waiter to the front of queue_tasks so it
     // launches as a concurrent lane; callers must hold mutex_tasks (runs inside process_new_tasks)
     void moe_promote_aged_locked();
+    // earliest future/present aging-trigger time (ms epoch) among deferred participants whose
+    // k is not currently running, interleave mode only; -1 when no trigger pends. Callers hold mutex_tasks.
+    int64_t moe_next_age_trigger_locked() const;
     int64_t moe_age_threshold() const;
 
     // process all pending tasks in the queue

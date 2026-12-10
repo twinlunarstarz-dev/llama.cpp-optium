@@ -278,6 +278,31 @@ void server_queue::set_moe_age_switch_ms(int64_t v) {
     moe_age_switch_ms = v;
 }
 
+int64_t server_queue::moe_next_age_trigger_locked() const {
+    // callers must hold mutex_tasks. Interleave mode only: the earliest (enqueue + threshold)
+    // among deferred participants whose k is not running. Feeds the main-loop wakeup so an aged
+    // waiter's promotion scan runs even when no new task arrives and the lane holder never
+    // releases - bounded wait must not depend on external traffic.
+    if (!moe_interleave_enabled() || queue_tasks_deferred.empty()) {
+        return -1;
+    }
+    const int64_t thr = moe_age_threshold();
+    int64_t best = -1;
+    for (const auto & t : queue_tasks_deferred) {
+        if (t.moe_k_effective <= 0) {
+            continue; // non-participants neither age nor wake
+        }
+        if (moe_running_by_k.count(t.moe_k_effective) != 0) {
+            continue; // its k is running: normal queueing, not aging
+        }
+        const int64_t trig = t.t_enqueued_ms + thr;
+        if (best < 0 || trig < best) {
+            best = trig;
+        }
+    }
+    return best;
+}
+
 int64_t server_queue::moe_age_threshold() const {
     if (moe_age_switch_ms >= 0) {
         return moe_age_switch_ms;
@@ -588,6 +613,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         if (idle_sleep_ms < 0) {
             return false;
         }
+        // never deep-sleep while a deferred cross-k waiter has an aging trigger pending:
+        // its bounded admission depends on this loop waking at the trigger (t_20141d7c)
+        if (moe_next_age_trigger_locked() >= 0) {
+            return false;
+        }
         int64_t now = ggml_time_ms();
         return (now - time_last_task) >= idle_sleep_ms;
     };
@@ -646,12 +676,24 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
-                // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                // wait for new tasks, or until the next cross-k aging trigger fires
+                // (interleave mode: the promotion scan must run at the trigger even with no
+                // arrivals and a holder that never releases), or timeout for the sleep check
+                const int64_t age_trigger = moe_next_age_trigger_locked();
+                int64_t wait_ms = std::chrono::milliseconds(max_wait_time).count();
+                if (age_trigger >= 0) {
+                    wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>(1, age_trigger - ggml_time_ms()));
+                }
+                bool res = condition_tasks.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]{
                     return (!queue_tasks.empty() || !running);
                 });
                 if (res) {
                     break; // new task arrived or terminate
+                }
+                // timed out: if an aging trigger elapsed, fall through to process_new_tasks so the
+                // periodic promote scan can admit the aged waiter (bounded wait, no traffic needed)
+                if (age_trigger >= 0 && ggml_time_ms() >= age_trigger) {
+                    break;
                 }
                 // otherwise, loop again to check sleeping condition
             }
