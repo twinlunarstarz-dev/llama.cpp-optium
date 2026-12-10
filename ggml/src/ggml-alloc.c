@@ -1133,6 +1133,29 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
 }
 
+GGML_API void ggml_gallocr_clear_buffer(ggml_gallocr_t galloc, int buffer_id, uint8_t value) {
+    if (galloc == NULL || buffer_id < 0 || buffer_id >= galloc->n_buffers) {
+        return;
+    }
+    struct vbuffer * buf = galloc->buffers[buffer_id];
+    if (buf == NULL) {
+        return;
+    }
+    // the same vbuffer can back multiple slots when one buffer type is used repeatedly; clear each distinct one once
+    for (int i = 0; i < buffer_id; i++) {
+        if (galloc->buffers[i] == buf) {
+            return;
+        }
+    }
+    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c] != NULL; ++c) {
+        ggml_backend_buffer_t chunk = buf->chunks[c];
+        // same semantics as ggml_backend_buffer_clear, but tolerant of backends without a clear op
+        if (chunk->size > 0 && chunk->iface.clear != NULL) {
+            chunk->iface.clear(chunk, value);
+        }
+    }
+}
+
 // utils
 
 static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(

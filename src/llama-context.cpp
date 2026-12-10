@@ -3090,9 +3090,44 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
+// t_b2b01da6: cross-k width-residue canonicalization. The scheduler's persistent compute buffers are
+// reused across forwards without reallocation (reallocs stay 0 through k switches); a wider-k forward
+// leaves residue that ulp-shifts later default-k logits (RCA t_74b1014e / locate t_7d65aae4: carriers
+// are the device + host scheduler compute arenas). Mirror the llama-graph effective-width resolution
+// and zero all scheduler scratch the first time a forward observes a different effective k. Same-k
+// reruns and fresh/rebuilt schedulers take no action, keeping fixed-k regimes byte-identical to
+// pre-fix binaries. Call site is between-forwards-only by construction (graph_compute entry).
+void llama_context::maybe_canonicalize_width_residue() {
+    const int32_t eff_k = cparams.warmup ? (int32_t) model.hparams.n_expert
+                      : get_moe_k_override() > 0 ? get_moe_k_override()
+                      : (int32_t) model.hparams.n_expert_used();
+
+    if (sched && sched.get() == width_canon_sched) {
+        if (eff_k == width_canon_k) {
+            return;
+        }
+    } else {
+        width_canon_sched = sched ? sched.get() : nullptr;
+        width_canon_k     = eff_k;
+        return;
+    }
+
+    const int64_t t0 = ggml_time_ms();
+    ggml_backend_sched_synchronize(sched.get());
+    ggml_backend_sched_clear_compute_buffers(sched.get());
+    const int64_t dt_ms = ggml_time_ms() - t0;
+
+    LLAMA_LOG_INFO("%s: canonicalized width residue k=%d -> k=%d in %lld ms\n",
+            __func__, width_canon_k, eff_k, (long long) dt_ms);
+
+    width_canon_k = eff_k;
+}
+
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    maybe_canonicalize_width_residue();
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
