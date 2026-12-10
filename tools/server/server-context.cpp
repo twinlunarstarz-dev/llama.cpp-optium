@@ -3102,6 +3102,7 @@ private:
         const int32_t k_tag = slot.moe_k_current;
 
         if (apc_registry.would_duplicate(key_toks.data(), key_toks.size(), k_tag)) {
+            apc_registry.note_would_duplicate();
             SLT_DBG(slot, "%s", "apc: publish skipped, identical content already resident\n");
             return; // identical content already resident: skip the expensive snapshot
         }

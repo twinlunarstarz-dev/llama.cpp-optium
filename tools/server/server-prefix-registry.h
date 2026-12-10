@@ -144,6 +144,13 @@ public:
     // lets the caller skip the expensive state snapshot before publishing.
     bool would_duplicate(const int32_t * tokens, size_t n, int32_t k_tag) const;
 
+    // Account for a publish skipped via the caller-side pre-snapshot would_duplicate()
+    // check, so such skips show up in pub_dup_skips exactly like registry-internal ones.
+    void note_would_duplicate() {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        ++stats_.pub_dup_skips;
+    }
+
     // Publish a snapshot. State bytes are moved in. Enforces the RAM budget by evicting
     // LRU blobs first; rejects (returns false) when the new blob cannot fit even alone.
     // other_cache_bytes counts host-RAM usage of sibling caches sharing the same envelope.
