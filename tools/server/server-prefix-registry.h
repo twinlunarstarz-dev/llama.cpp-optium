@@ -1,6 +1,6 @@
 #pragma once
 
-// Cross-slot prefix-state registry — content-addressed KV reuse for the optium server.
+// Cross-slot prefix-state registry - content-addressed KV reuse for the optium server.
 // vLLM APC parity, Phase 2 (card t_0f565a7c). Design of record:
 //   wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md
 //
@@ -51,7 +51,7 @@ struct base_key {
     }
 };
 
-// Fixed-layout serialization used as the hashing "extras" segment (ADR §3).
+// Fixed-layout serialization used as the hashing "extras" segment (ADR sec. 3).
 // Scalars are emitted byte-wise (endianness-independent). Layout totals 52 bytes.
 std::array<uint8_t, EXTRAS_SIZE> serialize_extras(const base_key & key, int32_t k_tag);
 
@@ -138,7 +138,7 @@ public:
     }
 
     // State access for the restore executor (server context). Valid until the next
-    // mutating call (single-threaded server loop guarantee; see ADR §5).
+    // mutating call (single-threaded server loop guarantee; see ADR sec. 5).
     const blob * get_state(uint64_t blob_id) const;
 
     size_t ram_usage() const { return ram_used_; }

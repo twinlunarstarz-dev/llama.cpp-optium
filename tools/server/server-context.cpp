@@ -1037,7 +1037,7 @@ private:
 
     // APC cross-slot prefix-state registry (card t_0f565a7c; ADR:
     // wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md).
-    // Inert unless LLAMA_SERVER_APC_R…GED).
+    // Inert unless the APC registry env flag is set.
     bool          apc_env_checked    = false;
     std::atomic<bool> apc_enabled    {false}; // written during load_model, read by health thread
     int           apc_block_size_env = apc::BLOCK_SIZE_DEFAULT;
@@ -1145,7 +1145,7 @@ private:
 
         apc_parse_env_once();
         if (!is_resume) {
-            apc_registry.invalidate(); // fresh (re)load: entries belong to the old model instance (ADR §5)
+            apc_registry.invalidate(); // fresh (re)load: entries belong to the old model instance (ADR sec. 5)
         }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -1829,7 +1829,7 @@ private:
 
             if (apc_enabled && !task.is_stateless()) {
                 // APC mode: the keyed + verified registry is the ONLY cross-task KV-reuse
-                // source (ADR §5 D8). The legacy similarity-scored loader is bypassed: its
+                // source (ADR sec. 5 D8). The legacy similarity-scored loader is bypassed: its
                 // entries carry no compound key and would keep the cross-k exposure alive.
                 apc_try_reuse(*ret, task);
             } else if (update_cache) {
@@ -2872,7 +2872,7 @@ private:
     // ------------------------------------------------------------------------
     // APC cross-slot prefix-state registry (card t_0f565a7c). Design of record:
     // wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md
-    // Every hook below is inert unless LLAMA_SERVER_APC_R…ged,
+    // Every hook below is inert unless the APC registry env flag is enabled,
     // flag-off behavior is bit-identical to master.
     // ------------------------------------------------------------------------
 
@@ -2967,7 +2967,7 @@ private:
         if (apc_ram_mib_env > 0) {
             cfg.ram_limit_bytes = size_t(apc_ram_mib_env) * 1024ull * 1024ull;
         } else if (params_base.cache_ram_mib > 0) {
-            // ride the same envelope as the legacy prompt cache (ADR §5 D6)
+            // ride the same envelope as the legacy prompt cache (ADR sec. 5 D6)
             cfg.ram_limit_bytes = size_t(params_base.cache_ram_mib) * 1024ull * 1024ull;
         }
         // cache_ram_mib == -1 (unlimited): registry stays unbounded, mirroring legacy semantics.
@@ -2983,7 +2983,7 @@ private:
     // Keyed + verified reuse attempt into the selected slot. Fails open: any miss or error
     // leaves the slot on the standard fresh-prefill path.
     void apc_try_reuse(server_slot & slot, const server_task & task) {
-        // v1 exclusions (ADR §5): LoRA/aLoRA-touched slots or tasks are neither reused nor
+        // v1 exclusions (ADR sec. 5): LoRA/aLoRA-touched slots or tasks are neither reused nor
         // published; their KV rows depend on adapter weights the compound key does not bind.
         if (!slot.lora.empty() || slot.alora_invocation_start >= 0 || !task.params.lora.empty()) {
             return;
@@ -3034,7 +3034,7 @@ private:
         }
 
         // Adopt the donor prompt record; the standard process_slot flow then computes
-        // n_past = lcp(donor, request) and appends/trims from there — same execution as
+        // n_past = lcp(donor, request) and appends/trims from there - same execution as
         // the legacy cache load, so reuse semantics inherit its production guarantees.
         slot.prompt.tokens = server_tokens(
                 std::vector<llama_token>(blob->tokens_all.begin(), blob->tokens_all.end()), false);
@@ -3044,12 +3044,12 @@ private:
         SLT_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
     }
 
-    // Publish the finished prompt's state at DONE_PROMPT — the unique moment where the
+    // Publish the finished prompt's state at DONE_PROMPT - the unique moment where the
     // sequence equals exactly the prompt (no generated tokens, no speculative checkpoints
     // yet). Bytes are copied out; the registry owns them afterwards. Any failure here only
     // forgoes future reuse; it never affects the current request's correctness.
     void apc_publish_prefix(server_slot & slot) {
-        // v1 gates (ADR §5): plain-text COMPLETION/INFILL only; no media; no checkpoints;
+        // v1 gates (ADR sec. 5): plain-text COMPLETION/INFILL only; no media; no checkpoints;
         // no LoRA/aLoRA influence on the slot.
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
             return;

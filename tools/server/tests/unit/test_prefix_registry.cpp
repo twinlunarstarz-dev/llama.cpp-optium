@@ -1,6 +1,6 @@
 // Unit suite for the APC prefix-state registry + sha256 (card t_0f565a7c).
 // Standalone: links only server-prefix-registry.cpp + server-sha256.cpp (no llama/ggml).
-// Covers the ADR §8 offline gates: golden vectors, chain semantics, key isolation,
+// Covers the ADR sec. 8 offline gates: golden vectors, chain semantics, key isolation,
 // corrupted-index injection rejection, LRU eviction, full-block edge cases, dedup.
 
 #include "server-prefix-registry.h"
@@ -145,9 +145,8 @@ int main() {
         // block 0 still verifies; block 1 candidate rejected -> reuse limited to 1 block
         CHECK(res.hit && res.reuse_tokens == B, "corrupted hash rejects extension, reuse=%d", res.reuse_tokens);
 
-        // restore integrity for subsequent checks
-        // (re-publish not needed; inject back the original by rebuilding registry state is complex —
-        //  instead verify token-corruption path on a fresh registry below)
+        // integrity for later checks is rebuilt from scratch in the next block;
+        // here we only verify the corruption path rejects, then move on
     }
     {
         registry reg2;

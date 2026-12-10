@@ -27,7 +27,7 @@ std::string hex_of(const std::array<uint8_t, 32> & h) {
 }
 
 // One chained block hash: H = sha256(parent_hash || extras || tokens).
-// Identical formulation on the publish and lookup sides (ADR §3, vLLM scheme:
+// Identical formulation on the publish and lookup sides (ADR sec. 3, vLLM scheme:
 // each block covers every token before it; divergence invalidates the suffix).
 void chain_hash(const std::array<uint8_t, 32> & parent,
                 const std::array<uint8_t, EXTRAS_SIZE> & extras,
@@ -57,7 +57,7 @@ std::array<uint8_t, EXTRAS_SIZE> serialize_extras(const base_key & key, int32_t 
     std::memcpy(e.data() + o, key.salt.data(), key.salt.size()); o += key.salt.size();
     put_u32(e.data() + o, key.gen); o += 4;
     e[o++] = 0; // reserved
-    static_assert(EXTRAS_SIZE == 52, "extras layout must total 52 bytes (ADR §3)");
+    static_assert(EXTRAS_SIZE == 52, "extras layout must total 52 bytes (ADR sec. 3)");
     return e;
 }
 
@@ -121,7 +121,7 @@ lookup_result registry::lookup(const int32_t * tokens, size_t n, int32_t k_req) 
     // Prefix reuse is anchored at token 0: only block-0 index candidates matter, and each
     // candidate is verified as ONE contiguous walk from block 0 (hash chain + plaintext
     // barrier per block). A candidate that fails at block j contributes run = j; there is
-    // no mid-chain resume — contiguity from 0 is part of the reuse contract (ADR §4).
+    // no mid-chain resume - contiguity from 0 is part of the reuse contract (ADR sec. 4).
     std::array<uint8_t, 32> h0{};
     {
         std::array<uint8_t, 32> root{}; // parent of block 0 = all zeros

@@ -1,7 +1,7 @@
 #pragma once
 
 // Minimal FIPS 180-4 SHA-256 for the APC prefix-state registry (t_0f565a7c).
-// See wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md (§3).
+// See wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md (sec. 3).
 // Reference-structure implementation validated against golden vectors by
 // test-server-prefix-registry. Used for cache addressing integrity, not for
 // secrets; no constant-time guarantees claimed or needed.
