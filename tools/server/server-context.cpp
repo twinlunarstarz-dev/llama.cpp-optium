@@ -278,6 +278,14 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
+    // APC registry: task id whose prompt state awaits a deferred publish (-1 = none).
+    // The DONE_PROMPT transition happens BEFORE the final prompt chunk is submitted
+    // for decode (checkpoint tail handling ref https://github.com/ggml-org/llama.cpp/pull/20288),
+    // so a snapshot taken there would miss its cells. The publish runs on the first
+    // decode cycle afterwards: all prompt cells are then committed and no generated
+    // token has entered prompt.tokens yet (those are appended during batch building).
+    int64_t apc_publish_task_id = -1;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -3058,10 +3066,12 @@ private:
         SLT_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
     }
 
-    // Publish the finished prompt's state at DONE_PROMPT - the unique moment where the
-    // sequence equals exactly the prompt (no generated tokens, no speculative checkpoints
-    // yet). Bytes are copied out; the registry owns them afterwards. Any failure here only
-    // forgoes future reuse; it never affects the current request's correctness.
+    // Publish a finished prompt's state. Called deferred from the top of the next decode
+    // cycle (see apc_publish_task_id): by then the final prompt batch is committed to the
+    // KV cache and no generated token has been appended to prompt.tokens, so the captured
+    // sequence equals exactly the prompt. Bytes are copied out; the registry owns them
+    // afterwards. Any failure here only forgoes future reuse; it never affects the
+    // current request's correctness.
     void apc_publish_prefix(server_slot & slot) {
         // v1 gates (ADR sec. 5): plain-text COMPLETION/INFILL only; no media;
         // no LoRA/aLoRA influence on the slot. Context checkpoints ARE carried
@@ -4002,6 +4012,19 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
+                // APC: consume a deferred prompt-state publish. Runs before every other
+                // guard on purpose: publishing adds nothing to the batch, and the batch-full
+                // / batching-compat guards below must not be able to starve it. At this point
+                // the previous cycle's final prompt batch is fully decoded (cells committed)
+                // and generated tokens have not been appended to prompt.tokens yet, so the
+                // snapshot covers exactly the prompt.
+                if (apc_enabled && slot.apc_publish_task_id >= 0
+                        && slot.state == SLOT_STATE_DONE_PROMPT
+                        && slot.task && slot.task->id == slot.apc_publish_task_id) {
+                    slot.apc_publish_task_id = -1;
+                    apc_publish_prefix(slot);
+                }
+
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
@@ -4559,7 +4582,8 @@ private:
                         slot.state = SLOT_STATE_DONE_PROMPT;
 
                         if (apc_enabled) {
-                            apc_publish_prefix(slot);
+                            // deferred to the next decode cycle: see apc_publish_task_id
+                            slot.apc_publish_task_id = slot.task->id;
                         }
 
                         GGML_ASSERT(batch.size() > 0);
