@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -182,6 +183,10 @@ private:
 
     server_queue & queue_tasks;
     server_response & queue_results;
+
+    // APC registry stats snapshot, bound in the ctor to the impl instance
+    // (counter-only access is sleep-safe, same rationale as queue_tasks above)
+    std::function<json()> apc_stats_fn;
     std::unique_ptr<server_res_generator> create_response(bool bypass_sleep = false);
 
     // cached responses, to be used during sleep

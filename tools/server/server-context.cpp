@@ -5,7 +5,9 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-prefix-registry.h"
 #include "server-schema.h"
+#include "server-sha256.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -19,6 +21,7 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
@@ -274,6 +277,14 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+
+    // APC registry: task id whose prompt state awaits a deferred publish (-1 = none).
+    // The DONE_PROMPT transition happens BEFORE the final prompt chunk is submitted
+    // for decode (checkpoint tail handling ref https://github.com/ggml-org/llama.cpp/pull/20288),
+    // so a snapshot taken there would miss its cells. The publish runs on the first
+    // decode cycle afterwards: all prompt cells are then committed and no generated
+    // token has entered prompt.tokens yet (those are appended during batch building).
+    int64_t apc_publish_task_id = -1;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1032,6 +1043,16 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // APC cross-slot prefix-state registry (card t_0f565a7c; ADR:
+    // wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md).
+    // Inert unless the APC registry env flag is set.
+    bool          apc_env_checked    = false;
+    std::atomic<bool> apc_enabled    {false}; // written during load_model, read by health thread
+    int           apc_block_size_env = apc::BLOCK_SIZE_DEFAULT;
+    long long     apc_ram_mib_env    = 0; // 0 = derive from the --cache-ram envelope
+    uint32_t      apc_gen            = 0; // bumped on every fresh model (re)load
+    apc::registry apc_registry;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1129,6 +1150,11 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        apc_parse_env_once();
+        if (!is_resume) {
+            apc_registry.invalidate(); // fresh (re)load: entries belong to the old model instance (ADR sec. 5)
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1247,6 +1273,10 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        if (apc_enabled && !is_resume) {
+            apc_init_for_model(); // bump gen, bind the compound key, wipe + reinit the registry
+        }
 
         try {
             decision.init(model_tgt);
@@ -1805,7 +1835,12 @@ private:
             // cache prompts only for the tasks that reuse them
             update_cache = update_cache && !task.is_stateless();
 
-            if (update_cache) {
+            if (apc_enabled && !task.is_stateless()) {
+                // APC mode: the keyed + verified registry is the ONLY cross-task KV-reuse
+                // source (ADR sec. 5 D8). The legacy similarity-scored loader is bypassed: its
+                // entries carry no compound key and would keep the cross-k exposure alive.
+                apc_try_reuse(*ret, task);
+            } else if (update_cache) {
                 SRV_TRC("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
@@ -2842,6 +2877,304 @@ private:
         return n_read;
     }
 
+    // ------------------------------------------------------------------------
+    // APC cross-slot prefix-state registry (card t_0f565a7c). Design of record:
+    // wiki/projects/llama-cpp-optium/prefix-cache-registry-adr-2026-12-10.md
+    // Every hook below is inert unless the APC registry env flag is enabled,
+    // flag-off behavior is bit-identical to master.
+    // ------------------------------------------------------------------------
+
+    void apc_parse_env_once() {
+        if (apc_env_checked) {
+            return;
+        }
+        apc_env_checked = true;
+
+        const auto env_flag_on = [](const char * name) {
+            const char * v = getenv(name);
+            if (!v) {
+                return false;
+            }
+            const std::string s(v);
+            return s == "1" || s == "true" || s == "yes" || s == "on";
+        };
+
+        apc_enabled = env_flag_on("LLAMA_SERVER_APC_REGISTRY");
+        if (!apc_enabled) {
+            return;
+        }
+
+        const auto env_ll = [](const char * name, long long fallback) -> long long {
+            const char * v = getenv(name);
+            if (!v || !*v) {
+                return fallback;
+            }
+            try {
+                return std::stoll(v);
+            } catch (const std::exception &) {
+                return fallback;
+            }
+        };
+
+        apc_block_size_env = int(env_ll("LLAMA_SERVER_APC_BLOCK_SIZE", apc::BLOCK_SIZE_DEFAULT));
+        apc_ram_mib_env    = env_ll("LLAMA_SERVER_APC_RAM_MIB", 0);
+
+        // no envelope to ride (--cache-ram disabled) and no explicit override: refuse to enable
+        if (params_base.cache_ram_mib == 0 && apc_ram_mib_env <= 0) {
+            SRV_WRN("%s", "apc: LLAMA_SERVER_APC_REGISTRY is set but --cache-ram is disabled and LLAMA_SERVER_APC_RAM_MIB is unset; APC stays off\n");
+            apc_enabled = false;
+        }
+    }
+
+    void apc_init_for_model() {
+        ++apc_gen;
+
+        apc::base_key key;
+        const int32_t n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+
+        const std::string fp_src =
+            "optium-apc-v1|model|" + params_base.model.path +
+            "|vocab=" + std::to_string(n_vocab) +
+            "|n_expert=" + std::to_string(moe_n_expert) +
+            "|k_def="   + std::to_string(moe_default_k) +
+            "|ftype="   + std::to_string(static_cast<int>(llama_model_ftype(model_tgt)));
+        const auto model_hash = sha256(fp_src.data(), fp_src.size());
+        std::copy(model_hash.begin(), model_hash.begin() + key.model_fp.size(), key.model_fp.begin());
+
+        const std::string tok_src = "optium-apc-v1|tok|" + std::to_string(n_vocab);
+        const auto tok_hash = sha256(tok_src.data(), tok_src.size());
+        std::copy(tok_hash.begin(), tok_hash.begin() + key.tok_fp.size(), key.tok_fp.begin());
+
+        key.kv_dtype_k = static_cast<uint8_t>(params_base.cache_type_k);
+        key.kv_dtype_v = static_cast<uint8_t>(params_base.cache_type_v);
+
+        // salt: env-fixed for reproducible negative tests, otherwise random per process
+        const char * salt_env = getenv("LLAMA_SERVER_APC_SALT");
+        const std::string salt_str(salt_env ? salt_env : "");
+        if (salt_str.size() == 32) {
+            const auto hex_val = [](char c) -> int {
+                return (c >= '0' && c <= '9') ? (c - '0') : ((c | 0x20) - 'a' + 10);
+            };
+            for (size_t i = 0; i < key.salt.size(); ++i) {
+                key.salt[i] = uint8_t(hex_val(salt_str[2 * i]) * 16 + hex_val(salt_str[2 * i + 1]));
+            }
+        } else {
+            if (salt_env) {
+                SRV_WRN("%s", "apc: LLAMA_SERVER_APC_SALT must be 32 hex chars; using a random salt\n");
+            }
+            std::random_device rd;
+            for (auto & b : key.salt) {
+                b = uint8_t(rd());
+            }
+        }
+        key.gen = apc_gen;
+
+        apc::config cfg;
+        cfg.block_size      = apc_block_size_env > 0 ? apc_block_size_env : apc::BLOCK_SIZE_DEFAULT;
+        cfg.ram_limit_bytes = 0;
+        if (apc_ram_mib_env > 0) {
+            cfg.ram_limit_bytes = size_t(apc_ram_mib_env) * 1024ull * 1024ull;
+        } else if (params_base.cache_ram_mib > 0) {
+            // ride the same envelope as the legacy prompt cache (ADR sec. 5 D6)
+            cfg.ram_limit_bytes = size_t(params_base.cache_ram_mib) * 1024ull * 1024ull;
+        }
+        // cache_ram_mib == -1 (unlimited): registry stays unbounded, mirroring legacy semantics.
+
+        apc_registry.init(key, cfg);
+
+        SRV_INF("apc: prefix-state registry enabled (gen=%u, block_size=%d, ram_limit=%.1f MiB, kv dtypes k=%d v=%d)\n",
+                apc_gen, apc_registry.block_size(),
+                double(cfg.ram_limit_bytes) / (1024.0 * 1024.0),
+                int(params_base.cache_type_k), int(params_base.cache_type_v));
+    }
+
+    // Keyed + verified reuse attempt into the selected slot. Fails open: any miss or error
+    // leaves the slot on the standard fresh-prefill path.
+    void apc_try_reuse(server_slot & slot, const server_task & task) {
+        // v1 exclusions (ADR sec. 5): LoRA/aLoRA-touched slots or tasks are neither reused nor
+        // published; their KV rows depend on adapter weights the compound key does not bind.
+        if (!slot.lora.empty() || slot.alora_invocation_start >= 0 || !task.params.lora.empty()) {
+            return;
+        }
+
+        const llama_tokens & toks = task.tokens.get_tokens();
+        if (toks.empty()) {
+            return;
+        }
+
+        std::vector<int32_t> key_toks(toks.begin(), toks.end());
+        const auto res = apc_registry.lookup(key_toks.data(), key_toks.size(), task.moe_k_effective);
+        if (!res.hit) {
+            return;
+        }
+
+        const auto * blob = apc_registry.get_state(res.blob_id);
+        if (blob == nullptr || blob->main_state.empty() ||
+            int(blob->tokens_all.size()) > n_ctx_slot()) {
+            apc_registry.note_restore_failure();
+            return;
+        }
+
+        // Execution mirrors the legacy prompt_load success path exactly: clear the
+        // destination sequence, then write the state blobs back in.
+        slot.mem.seq_rm(slot.id, -1, -1);
+
+        const size_t n_main = llama_state_seq_set_data_ext(
+                ctx_tgt, blob->main_state.data(), blob->main_state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        bool ok = (n_main == blob->main_state.size());
+
+        if (ok && !blob->drft_state.empty()) {
+            if (ctx_dft == nullptr) {
+                ok = false; // blob expects draft state that this instance cannot host
+            } else {
+                const size_t n_drft = llama_state_seq_set_data_ext(
+                        ctx_dft, blob->drft_state.data(), blob->drft_state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                ok = (n_drft == blob->drft_state.size());
+            }
+        }
+
+        if (!ok) {
+            SLT_WRN(slot, "apc: state restore failed (%zu of %zu bytes), falling back to fresh prefill\n",
+                    n_main, blob->main_state.size());
+            slot.prompt_clear();
+            apc_registry.note_restore_failure();
+            return;
+        }
+
+        // Adopt the donor prompt record; the standard process_slot flow then computes
+        // n_past = lcp(donor, request) and appends/trims from there - same execution as
+        // the legacy cache load, so reuse semantics inherit its production guarantees.
+        slot.prompt.tokens = server_tokens(
+                std::vector<llama_token>(blob->tokens_all.begin(), blob->tokens_all.end()), false);
+        // Reinstate the checkpoint set exactly as published (copies: the blob
+        // stays intact for future restores). Mirrors how the legacy cache moves
+        // the whole server_prompt record, checkpoints included, between slots.
+        slot.prompt.checkpoints.clear();
+        for (const auto & cs : blob->ckpts) {
+            common_prompt_checkpoint c;
+            c.n_tokens  = cs.n_tokens;
+            c.id_task   = cs.id_task;
+            c.pos_min   = cs.pos_min;
+            c.pos_max   = cs.pos_max;
+            c.data_tgt  = cs.data_tgt;
+            c.data_dft  = cs.data_dft;
+            c.data_spec = cs.data_spec;
+            slot.prompt.checkpoints.push_back(c);
+        }
+
+        apc_registry.note_restore_success(res.reuse_tokens);
+        SLT_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
+    }
+
+    // Publish a finished prompt's state. Called deferred from the top of the next decode
+    // cycle (see apc_publish_task_id): by then the final prompt batch is committed to the
+    // KV cache and no generated token has been appended to prompt.tokens, so the captured
+    // sequence equals exactly the prompt. Bytes are copied out; the registry owns them
+    // afterwards. Any failure here only forgoes future reuse; it never affects the
+    // current request's correctness.
+    void apc_publish_prefix(server_slot & slot) {
+        // v1 gates (ADR sec. 5): plain-text COMPLETION/INFILL only; no media;
+        // no LoRA/aLoRA influence on the slot. Context checkpoints ARE carried
+        // (see below): long prompts (> checkpoint_min_step tokens) grow context
+        // checkpoints during prefill, and a hit must reproduce exactly what a
+        // fresh prefill computes - checkpoint set included. The legacy prompt
+        // cache does the same by stashing the whole server_prompt record.
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
+            SLT_DBG(slot, "apc: publish skipped, task type %d\n", (int) slot.task->type);
+            return;
+        }
+        if (slot.prompt.tokens.has_mtmd) {
+            SLT_DBG(slot, "%s", "apc: publish skipped, multimodal prompt\n");
+            return;
+        }
+        if (!slot.lora.empty() || !slot.task->params.lora.empty() || slot.alora_invocation_start >= 0) {
+            SLT_DBG(slot, "%s", "apc: publish skipped, lora/aLoRA active\n");
+            return;
+        }
+
+        const llama_tokens & toks = slot.prompt.tokens.get_tokens();
+        if (toks.size() < size_t(apc_registry.block_size())) {
+            SLT_DBG(slot, "apc: publish skipped, %zu tokens < block size %d\n", toks.size(), apc_registry.block_size());
+            return; // sub-block prompts are not publishable
+        }
+
+        std::vector<int32_t> key_toks(toks.begin(), toks.end());
+        const int32_t k_tag = slot.moe_k_current;
+
+        if (apc_registry.would_duplicate(key_toks.data(), key_toks.size(), k_tag)) {
+            apc_registry.note_would_duplicate();
+            SLT_DBG(slot, "%s", "apc: publish skipped, identical content already resident\n");
+            return; // identical content already resident: skip the expensive snapshot
+        }
+
+        const size_t sz_main = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t sz_drft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (sz_main == 0) {
+            return;
+        }
+
+        std::vector<uint8_t> main_buf(sz_main);
+        std::vector<uint8_t> drft_buf(sz_drft);
+        if (llama_state_seq_get_data_ext(ctx_tgt, main_buf.data(), sz_main, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz_main) {
+            SRV_WRN("%s", "apc: target state snapshot short read, skipping publish\n");
+            return;
+        }
+        if (ctx_dft && sz_drft > 0) {
+            if (llama_state_seq_get_data_ext(ctx_dft, drft_buf.data(), sz_drft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz_drft) {
+                SRV_WRN("%s", "apc: draft state snapshot short read, skipping publish\n");
+                return;
+            }
+        }
+
+        // Carry the checkpoint set verbatim (copy: the live slot keeps its own
+        // records for the remainder of this generation). Legacy prompt cache
+        // copies them into the cached record the same way.
+        std::vector<apc::checkpoint_snapshot> ckpt_snaps;
+        ckpt_snaps.reserve(slot.prompt.checkpoints.size());
+        for (const auto & c : slot.prompt.checkpoints) {
+            apc::checkpoint_snapshot cs;
+            cs.n_tokens  = c.n_tokens;
+            cs.id_task   = c.id_task;
+            cs.pos_min   = c.pos_min;
+            cs.pos_max   = c.pos_max;
+            cs.data_tgt  = c.data_tgt;
+            cs.data_dft  = c.data_dft;
+            cs.data_spec = c.data_spec;
+            ckpt_snaps.push_back(std::move(cs));
+        }
+
+        const size_t other = prompt_cache ? prompt_cache->size() : 0; // joint --cache-ram accounting
+        apc_registry.publish(std::move(key_toks), k_tag, std::move(main_buf), std::move(drft_buf), other, std::move(ckpt_snaps));
+    }
+
+public:
+    // consumed by server_routes::init_routes health handler (counter-only, sleep-safe)
+    json apc_stats_json() const {
+        if (!apc_enabled) {
+            return {{"enabled", false}};
+        }
+        const auto s = apc_registry.get_stats();
+        return {
+            {"enabled",          true},
+            {"block_size",       apc_registry.block_size()},
+            {"lookups",          s.lookups},
+            {"hits",             s.hits},
+            {"misses",           s.misses},
+            {"hit_blocks",       s.hit_blocks},
+            {"publishes",        s.publishes},
+            {"pub_dup_skips",    s.pub_dup_skips},
+            {"pub_rejects",      s.pub_rejects},
+            {"evictions",        s.evictions},
+            {"restores_ok",      s.restores_ok},
+            {"restores_fail",    s.restores_fail},
+            {"verify_rejects",   s.verify_rejects},
+            {"est_tokens_saved", s.est_tokens_saved},
+            {"bytes",            s.bytes},
+            {"blobs",            s.blobs},
+        };
+    }
+
+private:
     // Resolve + clamp the requested MoE routing width into task.moe_k_effective (and child tasks).
     // - non-MoE model: effective k stays 0 -> lanes inactive, behavior identical to before kv_overrides existed
     // - no/explicitly-cleared override: load-time hparams value (fallback 8 per plan)
@@ -3467,6 +3800,32 @@ private:
     }
 
     void pre_decode() {
+        // APC: consume deferred prompt-state publishes FIRST, before any other pass of
+        // this cycle can mutate prompt.tokens or memory. Timing contract:
+        //  - the previous cycle's final prompt batch is fully decoded (all prompt cells
+        //    committed to the KV cache);
+        //  - the first generated token has been sampled but NOT yet appended: that append
+        //    happens further down, in the `iterate(generating, handle_last_sampled_token)`
+        //    pass, so prompt.tokens still equals exactly the prompt here;
+        //  - the slot state is already SLOT_STATE_GENERATING (post_decode flips it right
+        //    after the prompt batch is evaluated), so the marker's task-id equality plus
+        //    is_processing() - not the state - identify pending publishes. A marker left
+        //    behind by a released/cancelled task is inert: ids are unique and monotonic.
+        if (apc_enabled) {
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.apc_publish_task_id >= 0 && slot.is_processing()
+                        && slot.task && slot.task->id == slot.apc_publish_task_id) {
+                    slot.apc_publish_task_id = -1;
+                    try {
+                        apc_publish_prefix(slot);
+                    } catch (const std::exception & e) {
+                        // fail-open contract: a failed publish only forgoes future reuse
+                        SRV_WRN("apc: deferred publish threw (%s), continuing without registry entry\n", e.what());
+                    }
+                }
+            });
+        }
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4235,6 +4594,11 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+
+                        if (apc_enabled) {
+                            // deferred to the next decode cycle: see apc_publish_task_id
+                            slot.apc_publish_task_id = slot.task->id;
+                        }
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -5278,7 +5642,8 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
         : params(params),
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
-          queue_results(ctx_server.impl->queue_results) {
+          queue_results(ctx_server.impl->queue_results),
+          apc_stats_fn([p = ctx_server.impl.get()] { return p->apc_stats_json(); }) {
     init_routes();
 
     // note: this must be registered before load_model()
@@ -5414,7 +5779,8 @@ void server_routes::init_routes() {
         GGML_UNUSED(ctx_server);
 
         // additive MoE lane observability (queue state only - safe during sleeping)
-        res->ok({{"status", "ok"}, {"moe", queue_tasks.moe_stats_json()}});
+        // APC registry counters are mutex-guarded copies - also safe during sleeping
+        res->ok({{"status", "ok"}, {"moe", queue_tasks.moe_stats_json()}, {"apc", apc_stats_fn ? apc_stats_fn() : json{{"enabled", false}}}});
         return res;
     };
 
