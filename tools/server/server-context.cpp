@@ -2913,7 +2913,7 @@ private:
 
         // no envelope to ride (--cache-ram disabled) and no explicit override: refuse to enable
         if (params_base.cache_ram_mib == 0 && apc_ram_mib_env <= 0) {
-            SRV_WRN("apc: LLAMA_SERVER_APC_REGISTRY is set but --cache-ram is disabled and LLAMA_SERVER_APC_RAM_MIB is unset; APC stays off\n");
+            SRV_WRN("%s", "apc: LLAMA_SERVER_APC_REGISTRY is set but --cache-ram is disabled and LLAMA_SERVER_APC_RAM_MIB is unset; APC stays off\n");
             apc_enabled = false;
         }
     }
@@ -2952,7 +2952,7 @@ private:
             }
         } else {
             if (salt_env) {
-                SRV_WRN("apc: LLAMA_SERVER_APC_SALT must be 32 hex chars; using a random salt\n");
+                SRV_WRN("%s", "apc: LLAMA_SERVER_APC_SALT must be 32 hex chars; using a random salt\n");
             }
             std::random_device rd;
             for (auto & b : key.salt) {
@@ -3041,7 +3041,7 @@ private:
         slot.prompt.checkpoints.clear(); // published prompts never carry checkpoints (publish gate)
 
         apc_registry.note_restore_success(res.reuse_tokens);
-        SRV_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
+        SLT_TRC(slot, "apc: reused %d-token prefix from blob %" PRId64 "\n", res.reuse_tokens, (int64_t) res.blob_id);
     }
 
     // Publish the finished prompt's state at DONE_PROMPT — the unique moment where the
@@ -3082,12 +3082,12 @@ private:
         std::vector<uint8_t> main_buf(sz_main);
         std::vector<uint8_t> drft_buf(sz_drft);
         if (llama_state_seq_get_data_ext(ctx_tgt, main_buf.data(), sz_main, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz_main) {
-            SRV_WRN("apc: target state snapshot short read, skipping publish\n");
+            SRV_WRN("%s", "apc: target state snapshot short read, skipping publish\n");
             return;
         }
         if (ctx_dft && sz_drft > 0) {
             if (llama_state_seq_get_data_ext(ctx_dft, drft_buf.data(), sz_drft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz_drft) {
-                SRV_WRN("apc: draft state snapshot short read, skipping publish\n");
+                SRV_WRN("%s", "apc: draft state snapshot short read, skipping publish\n");
                 return;
             }
         }
@@ -3096,6 +3096,8 @@ private:
         apc_registry.publish(std::move(key_toks), k_tag, std::move(main_buf), std::move(drft_buf), other);
     }
 
+public:
+    // consumed by server_routes::init_routes health handler (counter-only, sleep-safe)
     json apc_stats_json() const {
         if (!apc_enabled) {
             return {{"enabled", false}};
@@ -3121,6 +3123,7 @@ private:
         };
     }
 
+private:
     // Resolve + clamp the requested MoE routing width into task.moe_k_effective (and child tasks).
     // - non-MoE model: effective k stays 0 -> lanes inactive, behavior identical to before kv_overrides existed
     // - no/explicitly-cleared override: load-time hparams value (fallback 8 per plan)
@@ -5561,7 +5564,8 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
         : params(params),
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
-          queue_results(ctx_server.impl->queue_results) {
+          queue_results(ctx_server.impl->queue_results),
+          apc_stats_fn([p = ctx_server.impl.get()] { return p->apc_stats_json(); }) {
     init_routes();
 
     // note: this must be registered before load_model()
@@ -5698,7 +5702,7 @@ void server_routes::init_routes() {
 
         // additive MoE lane observability (queue state only - safe during sleeping)
         // APC registry counters are mutex-guarded copies - also safe during sleeping
-        res->ok({{"status", "ok"}, {"moe", queue_tasks.moe_stats_json()}, {"apc", apc_stats_json()}});
+        res->ok({{"status", "ok"}, {"moe", queue_tasks.moe_stats_json()}, {"apc", apc_stats_fn ? apc_stats_fn() : json{{"enabled", false}}}});
         return res;
     };
 
