@@ -665,6 +665,11 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    // moe_k_effective of the task whose KV these cells encode (0 = non-MoE / no lane).
+    // An entry is restorable only into a request resolving to the same k: restoring a
+    // donor computed under a different expert routing width injects foreign-routing KV
+    // into the requester's prefix (cross-k contamination).
+    int32_t moe_k = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -695,9 +700,10 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // moe_k keys every entry: dedup, containment pruning and restore are all per-k
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, int32_t moe_k);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t moe_k);
 
     void update();
 };

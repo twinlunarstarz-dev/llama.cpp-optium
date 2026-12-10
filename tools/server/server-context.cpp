@@ -286,6 +286,10 @@ struct server_slot {
     // MoE routing width of the currently (or last) running task; survives reset() so the
     // release callback can decrement the right lane after the task is gone
     int32_t moe_k_current = 0;
+    // moe_k under which the currently resident prompt KV was computed. Unlike moe_k_current
+    // (zeroed by release() for lane bookkeeping), this survives completion, so post-run
+    // idle-slot saves stay keyed to the routing width their cells were computed with.
+    int32_t moe_k_prompt = 0;
 
     size_t last_nl_pos = 0;
 
@@ -322,7 +326,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, moe_k_prompt);
         if (cur == nullptr) {
             return false;
         }
@@ -335,8 +339,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t moe_k) {
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, moe_k);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1812,7 +1816,7 @@ private:
 
                 ret->prompt_save(*prompt_cache);
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!ret->prompt_load(*prompt_cache, task.tokens, task.moe_k_effective)) {
                     ret->prompt_clear();
                 }
 
@@ -1985,6 +1989,7 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
         slot.moe_k_current = slot.task->moe_k_effective;
+        slot.moe_k_prompt  = slot.task->moe_k_effective;
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
