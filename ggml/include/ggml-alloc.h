@@ -73,6 +73,10 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// t_b2b01da6: zero-fill every chunk backing galloc buffer slot `buffer_id`.
+// Unallocated slots are no-ops. Used to canonicalize scratch-compute residue at expert-width transitions.
+GGML_API void ggml_gallocr_clear_buffer(ggml_gallocr_t galloc, int buffer_id, uint8_t value);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

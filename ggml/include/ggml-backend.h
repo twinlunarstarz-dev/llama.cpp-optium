@@ -357,6 +357,11 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
 
+
+    // t_b2b01da6: Zero-fill all scheduler-owned persistent compute buffers (per-backend graph-arena
+    // chunks, device and host). Weights, KV/memory and output buffers are never touched. Additive and
+    // inert unless called; intended exclusively at expert-width transition boundaries between forwards.
+    GGML_API void ggml_backend_sched_clear_compute_buffers(ggml_backend_sched_t sched);
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
     // returns the original input tensor of which `copy` is the current split input copy, or NULL if `copy` is not one

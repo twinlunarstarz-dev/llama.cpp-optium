@@ -291,6 +291,11 @@ public:
 
     // per-request MoE routing width override consumed at graph build time; see llama_kv_override_set()
     void set_moe_k_override(int32_t k) { moe_k_override.store(k, std::memory_order_relaxed); }
+
+    // t_b2b01da6: zero scheduler-owned persistent compute buffers when a forward observes a changed
+    // effective expert width, making default-width numerics history-independent by construction.
+    // No-op on same-k reruns and on freshly (re)built schedulers; see definition in llama-context.cpp.
+    void maybe_canonicalize_width_residue();
     int32_t get_moe_k_override() const { return moe_k_override.load(std::memory_order_relaxed); }
 
 private:
@@ -463,6 +468,11 @@ private:
 
     // per-request MoE routing width override consumed at graph build time; 0 = model default
     std::atomic<int32_t> moe_k_override{0};
+
+    // t_b2b01da6 width-residue canonicalization state: last canonicalized scheduler and the effective
+    // expert width observed at that point (-1 = none yet); raw pointer compare only, never dereferenced
+    ggml_backend_sched_t width_canon_sched = nullptr;
+    int32_t              width_canon_k     = -1;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

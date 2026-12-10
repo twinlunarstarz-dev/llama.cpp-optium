@@ -4809,6 +4809,18 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
 }
 
+void ggml_backend_sched_clear_compute_buffers(ggml_backend_sched_t sched) {
+    if (sched == nullptr) {
+        return;
+    }
+    // Zero every per-backend graph-arena chunk owned by the graph allocator: the persistent compute
+    // buffers (device and host-pinned) where expert-width residue accumulates across forwards.
+    // Weights, KV/memory and output buffers live outside the graph allocator and are never touched.
+    for (int i = 0; i < sched->n_backends; ++i) {
+        ggml_gallocr_clear_buffer(sched->galloc, i, 0);
+    }
+}
+
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
