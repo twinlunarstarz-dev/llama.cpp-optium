@@ -48,6 +48,11 @@ private:
     // moe_note_launch() can scan it, so the waited-ms of the task actually being served is
     // carried here and folded into the lane-switch log (consumed on the next launch).
     int64_t  moe_promoted_waited_ms = -1;          // -1: nothing carried
+    // cross-k interleaving (t_20141d7c): an aged waiter whose k is not running is promoted
+    // into a CONCURRENT lane instead of waiting for a full drain of the foreign lane.
+    // Resolved lazily from env LLAMA_MOE_INTERLEAVE (default: enabled; 0 = legacy full-drain).
+    // Per-k lane start ms feeds the held-ms bookkeeping when several lanes coexist.
+    std::map<int32_t, int64_t> moe_lane_since_by_k;
 
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
@@ -97,6 +102,8 @@ public:
     void moe_note_launch(int32_t k);
     void moe_note_release(int32_t k);
     int32_t moe_active_k_snapshot();
+    // cross-k interleaving mode (env LLAMA_MOE_INTERLEAVE, default on; 0 disables)
+    bool moe_interleave_enabled() const;
     void set_moe_age_switch_ms(int64_t v);
     json moe_stats_json();
 
@@ -182,6 +189,12 @@ private:
     // the gate block (saturated lanes stop swallowing same-k arrivals) and the force-admit
     // at the lane-idle boundary. No mid-decode preemption ever happens: only admissions change.
     std::deque<server_task>::iterator moe_worst_aged_waiter_locked();
+    // interleave mode: move the worst aged foreign-k waiter to the front of queue_tasks so it
+    // launches as a concurrent lane; callers must hold mutex_tasks (runs inside process_new_tasks)
+    void moe_promote_aged_locked();
+    // earliest future/present aging-trigger time (ms epoch) among deferred participants whose
+    // k is not currently running, interleave mode only; -1 when no trigger pends. Callers hold mutex_tasks.
+    int64_t moe_next_age_trigger_locked() const;
     int64_t moe_age_threshold() const;
 
     // process all pending tasks in the queue

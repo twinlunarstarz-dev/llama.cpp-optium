@@ -3393,43 +3393,75 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
-        int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
-        for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
-            try {
-                scoped_timer t(t_decode, n_decode);
-                // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
-                batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
-#ifdef DEBUG_TIMINGS
-                llama_synchronize(ctx_tgt);
-#endif
-
-                if (ok) {
-                    // move the head of the batch forward with the number of tokens we just processed
-                    off_next = off + n_tokens;
-
-                    // on successful decode, restore the original batch size
-                    n_batch = llama_n_batch(ctx_tgt);
-                } else {
-                    // try again with the updated n_batch
-                    continue;
+        // Segment the flat batch into maximal contiguous runs of entries sharing one MoE k.
+        // Entries are appended per-slot and each slot resolved its k once at admission, so a
+        // slot's run is contiguous and k-homogeneous and segments never split one. Each segment
+        // decodes under its own routing width: requests with differing expert counts make
+        // concurrent progress at ubatch granularity instead of serializing behind a full lane
+        // drain. A single-k batch yields exactly one segment -> chunk sequence identical to
+        // the legacy flat pass (no same-k behavior change).
+        struct k_segment { int32_t beg; int32_t end; int32_t k; };
+        std::vector<k_segment> k_segments;
+        if (batch.size() > 0) {
+            int32_t seg_beg = 0;
+            int32_t seg_k   = slots[batch.tokens[0].id_slot].moe_k_current;
+            for (int32_t i = 1; i <= batch.size(); i++) {
+                const int32_t k_i = i < batch.size() ? slots[batch.tokens[i].id_slot].moe_k_current : -1;
+                if (k_i != seg_k) {
+                    k_segments.push_back({ seg_beg, i, seg_k });
+                    seg_beg = i;
+                    seg_k   = k_i;
                 }
-            } catch (const std::exception & e) {
-                SRV_ERR("decode() failed: %s\n", e.what());
-                abort_all_slots("decode() failed: " + std::string(e.what()));
+            }
+        }
+
+        bool decoding_aborted = false;
+        for (const auto & seg : k_segments) {
+            if (decoding_aborted) {
                 break; // stop any further processing
             }
+            int32_t off = seg.beg;
+            while (off < seg.end) {
+                const int32_t n_tokens    = std::min(n_batch, seg.end - off);
+                const int32_t off_chunk   = off;
+                try {
+                    scoped_timer t(t_decode, n_decode);
+                    // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
-            try {
-                scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off);
-            } catch (const std::exception & e) {
-                SRV_ERR("post_decode() failed: %s\n", e.what());
-                abort_all_slots("post_decode() failed: " + std::string(e.what()));
-                break; // stop any further processing
+                    batch.render(off, n_tokens);
+                    bool ok = decode(n_batch, off, seg.k);
+#ifdef DEBUG_TIMINGS
+                    llama_synchronize(ctx_tgt);
+#endif
+
+                    if (ok) {
+                        // move the head of the segment forward with the number of tokens we just processed
+                        off += n_tokens;
+
+                        // on successful decode, restore the original batch size
+                        n_batch = llama_n_batch(ctx_tgt);
+                    } else {
+                        // try again with the updated n_batch
+                        continue;
+                    }
+                } catch (const std::exception & e) {
+                    SRV_ERR("decode() failed: %s\n", e.what());
+                    abort_all_slots("decode() failed: " + std::string(e.what()));
+                    decoding_aborted = true;
+                    break; // stop any further processing
+                }
+
+                try {
+                    scoped_timer t(t_post_decode, n_post_decode);
+                    post_decode(n_tokens, off_chunk);
+                } catch (const std::exception & e) {
+                    SRV_ERR("post_decode() failed: %s\n", e.what());
+                    abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                    decoding_aborted = true;
+                    break; // stop any further processing
+                }
             }
         }
     }
@@ -4314,7 +4346,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, int32_t lane_k) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -4345,15 +4377,18 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        // apply the admitted MoE lane width for this target-model decode; the draft context is a
-        // separate llama_context and keeps its load-time expert count untouched. Every running
-        // slot shares one k by construction (the admission gate forbids mixed lanes), so a single
-        // per-ubatch set covers the whole batch.
+        // apply the MoE routing width admitted for THIS decode segment; the draft context is a
+        // separate llama_context and keeps its load-time expert count untouched. update_slots()
+        // segments the flat batch by per-slot k, so every token in the physical batch resolved
+        // the same lane_k at admission - the assert makes cross-k mixing fail loudly instead of
+        // silently contaminating a request's numerics (per-request k fidelity, t_20141d7c).
         if (moe_n_expert > 0) {
-            const int32_t lane_k = queue_tasks.moe_active_k_snapshot();
-            if (lane_k > 0) {
-                llama_kv_override_set(ctx_tgt, "expert_used_count", lane_k);
+            GGML_ASSERT(lane_k > 0 && "MoE decode segment without a resolved k");
+            for (int32_t i = off; i < off + (int32_t) batch.view.size(); i++) {
+                const int32_t k_entry = slots[batch.tokens[i].id_slot].moe_k_current;
+                GGML_ASSERT(k_entry == lane_k && "cross-k ubatch mixing detected - k segmentation bug");
             }
+            llama_kv_override_set(ctx_tgt, "expert_used_count", lane_k);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

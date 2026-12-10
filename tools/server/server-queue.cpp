@@ -116,15 +116,14 @@ void server_queue::pop_deferred_task(int id_slot) {
             }
         } else {
             // True aging admission (QA MAJOR-1 fix): an aged minority-k waiter is force-admitted
-            // at the next SAFE boundary - a release boundary at which the lane is idle, i.e. no
-            // runner of any k exists anymore. Never mid-decode: running tasks always run to
-            // completion and mixed-k lanes stay structurally impossible (requirement 2). The
-            // matching gate-side block in process_new_tasks() keeps same-k arrivals from
-            // refilling the lane behind the waiter's back, so the idle boundary is reached
-            // within bounded drain even under unbroken saturation (Q2: minority k cannot starve).
+            // at the next SAFE boundary. Legacy mode: a release boundary at which the lane is
+            // idle, i.e. no runner of any k exists anymore - never mid-decode. Interleave mode:
+            // the aged waiter becomes its OWN concurrent lane while foreign-k runners continue
+            // (cross-k interleaving, t_20141d7c); mixed-k ubatches stay structurally impossible
+            // because the context segments each physical batch by k before decoding.
             auto aged = moe_worst_aged_waiter_locked();
             bool promoted = false;
-            if (aged != queue_tasks_deferred.end() && moe_running_by_k.empty()) {
+            if (aged != queue_tasks_deferred.end() && (moe_running_by_k.empty() || moe_interleave_enabled())) {
                 const int64_t waited_ms = ggml_time_ms() - aged->t_enqueued_ms;
                 QUE_INF("moe aging force-admit, id_task = %d, moe_k = %d, waited = %lld ms\n",
                         aged->id, aged->moe_k_effective, (long long) waited_ms);
@@ -182,6 +181,7 @@ void server_queue::moe_note_launch(int32_t k) {
     }
     moe_lanes_seen = true;
     const int64_t now = ggml_time_ms();
+    const bool lane_new = moe_running_by_k.find(k) == moe_running_by_k.end();
     if (moe_running_by_k.empty()) {
         const int32_t old_k = moe_active_k;
         int64_t max_waited_ms = 0;
@@ -196,9 +196,19 @@ void server_queue::moe_note_launch(int32_t k) {
         moe_lane_since_ms = now;
         moe_n_switches++;
         QUE_INF("moe lane switch %d -> %d (deferred max wait = %lld ms)\n", old_k, k, (long long) max_waited_ms);
-    } else if (moe_active_k != k && moe_running_by_k.count(k) == 0) {
+    } else if (lane_new && moe_interleave_enabled()) {
+        // cross-k interleaving: a new concurrent lane opens while foreign-k lanes keep running
+        moe_active_k      = k;
+        moe_lane_since_ms = now;
+        moe_n_switches++;
+        QUE_INF("moe lane activate k = %d (concurrent lanes = %zu, deferred max wait = %lld ms)\n",
+                k, moe_running_by_k.size() + 1, (long long) std::max<int64_t>(0, moe_promoted_waited_ms));
+    } else if (!lane_new && k != moe_active_k && !moe_interleave_enabled()) {
         // defensive: the admission gate should prevent this; log loudly if it ever happens
         QUE_WRN("moe lane anomaly: launching k = %d while lane k = %d is busy\n", k, moe_active_k);
+    }
+    if (lane_new) {
+        moe_lane_since_by_k[k] = now;
     }
     moe_running_by_k[k]++;
     // the carried value pertains to launches up to now; a later lane switch must not report
@@ -216,12 +226,18 @@ void server_queue::moe_note_release(int32_t k) {
         return;
     }
     if (--(it->second) <= 0) {
+        const int64_t since = moe_lane_since_by_k.count(k) != 0 ? moe_lane_since_by_k[k] : moe_lane_since_ms;
+        moe_lane_since_by_k.erase(k);
         moe_running_by_k.erase(it);
-    }
-    if (moe_running_by_k.empty()) {
-        const int32_t drained_k = moe_active_k;
-        moe_active_k = 0;
-        QUE_INF("moe lane drained, k = %d, held = %lld ms\n", drained_k, (long long) (ggml_time_ms() - moe_lane_since_ms));
+        if (moe_running_by_k.empty()) {
+            const int32_t drained_k = moe_active_k;
+            moe_active_k = 0;
+            moe_lane_since_by_k.clear();
+            QUE_INF("moe lane drained, k = %d, held = %lld ms\n", drained_k, (long long) (ggml_time_ms() - moe_lane_since_ms));
+        } else {
+            QUE_INF("moe lane deactivate k = %d, held = %lld ms, remaining lanes = %zu\n",
+                    k, (long long) (ggml_time_ms() - since), moe_running_by_k.size());
+        }
     }
 }
 
@@ -230,9 +246,61 @@ int32_t server_queue::moe_active_k_snapshot() {
     return moe_active_k;
 }
 
+bool server_queue::moe_interleave_enabled() const {
+    static const bool from_env = [] {
+        const char * s = getenv("LLAMA_MOE_INTERLEAVE");
+        // default ON; LLAMA_MOE_INTERLEAVE=0 restores the legacy full-drain serialization
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return from_env;
+}
+
+void server_queue::moe_promote_aged_locked() {
+    // cross-k interleaving admission driver: runs on every dispatch pass (main loop or yield
+    // worker), so an aged foreign-k waiter is promoted within age-threshold + scheduling
+    // granularity even while its k's lane holder never releases - no drain required.
+    auto aged = moe_worst_aged_waiter_locked();
+    if (aged == queue_tasks_deferred.end()) {
+        return;
+    }
+    const int64_t waited_ms = ggml_time_ms() - aged->t_enqueued_ms;
+    QUE_INF("moe interleave force-admit, id_task = %d, moe_k = %d, waited = %lld ms (lanes running = %zu)\n",
+            aged->id, aged->moe_k_effective, (long long) waited_ms, moe_running_by_k.size());
+    moe_promoted_waited_ms = std::max(moe_promoted_waited_ms, waited_ms);
+    moe_n_age_promotions++;
+    queue_tasks.emplace_front(std::move(*aged));
+    queue_tasks_deferred.erase(aged);
+    condition_tasks.notify_all();
+}
+
 void server_queue::set_moe_age_switch_ms(int64_t v) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     moe_age_switch_ms = v;
+}
+
+int64_t server_queue::moe_next_age_trigger_locked() const {
+    // callers must hold mutex_tasks. Interleave mode only: the earliest (enqueue + threshold)
+    // among deferred participants whose k is not running. Feeds the main-loop wakeup so an aged
+    // waiter's promotion scan runs even when no new task arrives and the lane holder never
+    // releases - bounded wait must not depend on external traffic.
+    if (!moe_interleave_enabled() || queue_tasks_deferred.empty()) {
+        return -1;
+    }
+    const int64_t thr = moe_age_threshold();
+    int64_t best = -1;
+    for (const auto & t : queue_tasks_deferred) {
+        if (t.moe_k_effective <= 0) {
+            continue; // non-participants neither age nor wake
+        }
+        if (moe_running_by_k.count(t.moe_k_effective) != 0) {
+            continue; // its k is running: normal queueing, not aging
+        }
+        const int64_t trig = t.t_enqueued_ms + thr;
+        if (best < 0 || trig < best) {
+            best = trig;
+        }
+    }
+    return best;
 }
 
 int64_t server_queue::moe_age_threshold() const {
@@ -241,8 +309,10 @@ int64_t server_queue::moe_age_threshold() const {
     }
     static const int64_t from_env = [] {
         const char * s = getenv("LLAMA_MOE_AGE_SWITCH_MS");
-        const int64_t v = s ? atoll(s) : 60000;
-        return v > 0 ? v : 60000;
+        // 45 s default: interleave-mode wait bound = threshold + scheduling granularity,
+        // kept under the 60 s acceptance target even with 1 s idle-loop wake slack
+        const int64_t v = s ? atoll(s) : 45000;
+        return v > 0 ? v : 45000;
     }();
     return from_env;
 }
@@ -255,7 +325,15 @@ bool server_queue::moe_task_promotable_locked(const server_task & task) const {
     if (moe_running_by_k.empty()) {
         return true; // idle: any participant may start a new lane
     }
-    return moe_running_by_k.count(k) != 0;
+    if (moe_running_by_k.count(k) != 0) {
+        return true; // its k is already running: joins the existing lane
+    }
+    // cross-k interleaving: an aged foreign-k waiter is promotable into its OWN concurrent
+    // lane; without this the periodic promote-scan would bounce off the gate back to deferred
+    if (moe_interleave_enabled() && ggml_time_ms() - task.t_enqueued_ms >= moe_age_threshold()) {
+        return true;
+    }
+    return false;
 }
 
 std::deque<server_task>::iterator server_queue::moe_worst_aged_waiter_locked() {
@@ -310,6 +388,8 @@ json server_queue::moe_stats_json() {
         {"n_age_promotions", moe_n_age_promotions},
         {"max_waited_ms",   max_waited_ms},
         {"age_switch_ms",   moe_age_threshold()},
+        {"interleave",      moe_interleave_enabled()},
+        {"n_lanes",         (int) moe_running_by_k.size()},
     };
 }
 
@@ -343,6 +423,12 @@ bool server_queue::process_new_tasks(bool is_yielding) {
             QUE_DBG("%s", "terminate\n");
             return true;
         }
+        // cross-k interleaving: on every dispatch pass, promote aged foreign-k waiters into
+        // concurrent lanes - bounded wait = age threshold + scheduling granularity, independent
+        // of how long the current lane holder keeps running (no drain required)
+        if (moe_interleave_enabled()) {
+            moe_promote_aged_locked();
+        }
         if (queue_tasks.empty()) {
             return false;
         }
@@ -357,17 +443,19 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         }
 
         // MoE k-lane admission: participants whose k does not match the active lane wait
-        // their turn instead of sharing the context with a different routing width.
+        // their turn instead of sharing the context with a different routing width - unless
+        // they have aged past the threshold in interleave mode, in which case they open their
+        // own concurrent lane (the context segments each physical batch by k, so mixed widths
+        // never enter one ubatch).
         if (task.moe_k_effective > 0) {
             moe_lanes_seen = true;
-            // True aging admission (QA MAJOR-1 fix), gate half: while an aged minority-k
-            // waiter exists, a busy lane must NOT swallow further tasks whose k is already
-            // running - those would bypass the deferred list forever and starve the waiter
-            // under unbroken saturation. They queue behind the waiter instead, so the lane
-            // drains and the waiter is force-admitted at the next idle boundary. Latency
-            // bound from the moment the waiter crosses the threshold: the drain of work
-            // already admitted (no preemption) plus scheduling granularity.
+            // Legacy full-drain aging gate: while an aged minority-k waiter exists, a busy lane
+            // must NOT swallow further tasks whose k is already running - those would bypass the
+            // deferred list forever and starve the waiter under unbroken saturation. Only needed
+            // when promotion requires an idle boundary; interleave mode gives the waiter its own
+            // lane within the age threshold, so same-k arrivals keep batching normally.
             const bool blocked_by_aging =
+                !moe_interleave_enabled() &&
                 !moe_running_by_k.empty() &&
                 moe_running_by_k.count(task.moe_k_effective) != 0 &&
                 moe_worst_aged_waiter_locked() != queue_tasks_deferred.end();
@@ -525,6 +613,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         if (idle_sleep_ms < 0) {
             return false;
         }
+        // never deep-sleep while a deferred cross-k waiter has an aging trigger pending:
+        // its bounded admission depends on this loop waking at the trigger (t_20141d7c)
+        if (moe_next_age_trigger_locked() >= 0) {
+            return false;
+        }
         int64_t now = ggml_time_ms();
         return (now - time_last_task) >= idle_sleep_ms;
     };
@@ -583,12 +676,24 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
-                // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                // wait for new tasks, or until the next cross-k aging trigger fires
+                // (interleave mode: the promotion scan must run at the trigger even with no
+                // arrivals and a holder that never releases), or timeout for the sleep check
+                const int64_t age_trigger = moe_next_age_trigger_locked();
+                int64_t wait_ms = std::chrono::milliseconds(max_wait_time).count();
+                if (age_trigger >= 0) {
+                    wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>(1, age_trigger - ggml_time_ms()));
+                }
+                bool res = condition_tasks.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]{
                     return (!queue_tasks.empty() || !running);
                 });
                 if (res) {
                     break; // new task arrived or terminate
+                }
+                // timed out: if an aging trigger elapsed, fall through to process_new_tasks so the
+                // periodic promote scan can admit the aged waiter (bounded wait, no traffic needed)
+                if (age_trigger >= 0 && ggml_time_ms() >= age_trigger) {
+                    break;
                 }
                 // otherwise, loop again to check sleeping condition
             }
