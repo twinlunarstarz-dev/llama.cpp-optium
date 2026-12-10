@@ -3799,6 +3799,32 @@ private:
     }
 
     void pre_decode() {
+        // APC: consume deferred prompt-state publishes FIRST, before any other pass of
+        // this cycle can mutate prompt.tokens or memory. Timing contract:
+        //  - the previous cycle's final prompt batch is fully decoded (all prompt cells
+        //    committed to the KV cache);
+        //  - the first generated token has been sampled but NOT yet appended: that append
+        //    happens further down, in the `iterate(generating, handle_last_sampled_token)`
+        //    pass, so prompt.tokens still equals exactly the prompt here;
+        //  - the slot state is already SLOT_STATE_GENERATING (post_decode flips it right
+        //    after the prompt batch is evaluated), so the marker's task-id equality plus
+        //    is_processing() - not the state - identify pending publishes. A marker left
+        //    behind by a released/cancelled task is inert: ids are unique and monotonic.
+        if (apc_enabled) {
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.apc_publish_task_id >= 0 && slot.is_processing()
+                        && slot.task && slot.task->id == slot.apc_publish_task_id) {
+                    slot.apc_publish_task_id = -1;
+                    try {
+                        apc_publish_prefix(slot);
+                    } catch (const std::exception & e) {
+                        // fail-open contract: a failed publish only forgoes future reuse
+                        SRV_WRN("apc: deferred publish threw (%s), continuing without registry entry\n", e.what());
+                    }
+                }
+            });
+        }
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4012,19 +4038,6 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                // APC: consume a deferred prompt-state publish. Runs before every other
-                // guard on purpose: publishing adds nothing to the batch, and the batch-full
-                // / batching-compat guards below must not be able to starve it. At this point
-                // the previous cycle's final prompt batch is fully decoded (cells committed)
-                // and generated tokens have not been appended to prompt.tokens yet, so the
-                // snapshot covers exactly the prompt.
-                if (apc_enabled && slot.apc_publish_task_id >= 0
-                        && slot.state == SLOT_STATE_DONE_PROMPT
-                        && slot.task && slot.task->id == slot.apc_publish_task_id) {
-                    slot.apc_publish_task_id = -1;
-                    apc_publish_prefix(slot);
-                }
-
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
