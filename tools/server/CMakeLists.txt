@@ -25,6 +25,10 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-prefix-registry.cpp
+    server-prefix-registry.h
+    server-sha256.cpp
+    server-sha256.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -69,3 +73,14 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# standalone unit suite for the APC prefix-state registry (card t_0f565a7c).
+# Links only the two pure host-side translation units - no llama/ggml dependency,
+# so it runs anywhere the toolchain does (see ADR §8 offline gates).
+set(TARGET test-server-prefix-registry)
+add_executable(${TARGET}
+    tests/unit/test_prefix_registry.cpp
+    server-prefix-registry.cpp
+    server-sha256.cpp
+)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
