@@ -96,7 +96,9 @@ struct mbox_runtime {
     std::mutex mtx;
     bool  inited          = false;
     bool  worker_started  = false;
-    std::map<const void *, mbox_entry *> by_key;
+    // registry key includes k: a lane switch to a different expert count must not
+    // reuse a slot whose geometry was built for another k
+    std::map<std::pair<const void *, int32_t>, mbox_entry *> by_key;
     std::vector<int> free_slots;
     std::array<std::atomic<mbox_entry *>, MOE_MBOX_MAX_SLOTS> entries{};   // index == slot id
     ggml_backend_t cpu_backend = nullptr;
@@ -409,7 +411,8 @@ int acquire(const layer_cfg & cfg) {
     auto & R = rt();
     std::lock_guard<std::mutex> lock(R.mtx);
 
-    auto existing = R.by_key.find(key);
+    const auto reg_key = std::make_pair((const void *) key, cfg.k);
+    auto existing = R.by_key.find(reg_key);
     if (existing != R.by_key.end()) {
         return existing->second->slot;
     }
@@ -447,7 +450,7 @@ int acquire(const layer_cfg & cfg) {
     }
 
     auto * e = new mbox_entry{ slot, cfg.gate_up, cfg.up, cfg.gate, cfg.down, cfg.n_embd, k, host, g, {} };
-    R.by_key[key] = e;
+    R.by_key[reg_key] = e;
     R.entries[slot].store(e, std::memory_order_release);
 
     if (!R.worker_started) {

@@ -31,8 +31,9 @@ constexpr int32_t MAX_K = 64;
 
 bool enabled();
 
-// Registers the layer on first sight (idempotent per registry key: the fused
-// gate_up pointer, or the split up pointer when no fused tensor exists).
+// Registers the layer on first sight (idempotent per registry key: the routing
+// tensor pointer AND k). A layer previously registered with a different k gets its
+// own slot instead of reusing one sized for the wrong expert count.
 // Returns the slot index, or -1 when the mailbox path cannot serve this layer.
 int acquire(const layer_cfg & cfg);
 

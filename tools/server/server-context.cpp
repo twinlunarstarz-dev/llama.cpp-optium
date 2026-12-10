@@ -283,6 +283,10 @@ struct server_slot {
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
 
+    // MoE routing width of the currently (or last) running task; survives reset() so the
+    // release callback can decrement the right lane after the task is gone
+    int32_t moe_k_current = 0;
+
     size_t last_nl_pos = 0;
 
     common_chat_input generated;
@@ -998,6 +1002,10 @@ private:
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
 
+    // cached MoE routing geometry of the target model (0 = non-MoE, lanes inactive)
+    int32_t moe_n_expert  = 0;
+    int32_t moe_default_k = 0;
+
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
@@ -1230,6 +1238,14 @@ private:
             return false;
         }
 
+        moe_n_expert  = llama_model_n_expert(model_tgt);
+        moe_default_k = llama_model_n_expert_used(model_tgt);
+        if (moe_n_expert > 0) {
+            SRV_INF("moe routing: n_expert = %d, default expert_used_count = %d, k cap = %s\n",
+                    moe_n_expert, moe_default_k,
+                    params_base.moe_k_cap > 0 ? std::to_string(params_base.moe_k_cap).c_str() : "model max");
+        }
+
         vocab = llama_model_get_vocab(model_tgt);
 
         try {
@@ -1443,6 +1459,9 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                // drain the MoE lane bookkeeping first so promotion sees the updated lane state
+                queue_tasks.moe_note_release(slots[id_slot].moe_k_current);
+                slots[id_slot].moe_k_current = 0;
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1557,6 +1576,9 @@ private:
         // wiring up server queues
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
             return process_single_task(std::move(task), is_yielding);
+        });
+        queue_tasks.on_pre_dispatch([this](server_task & task) {
+            resolve_moe_k(task);
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
@@ -1962,6 +1984,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.moe_k_current = slot.task->moe_k_effective;
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -1970,7 +1993,8 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
-        SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        SLT_INF(slot, "processing task, is_child = %d, moe_k = %d\n", slot.task->is_child(), slot.moe_k_current);
+        queue_tasks.moe_note_launch(slot.moe_k_current);
         return true;
     }
 
@@ -2816,6 +2840,48 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    // Resolve + clamp the requested MoE routing width into task.moe_k_effective (and child tasks).
+    // - non-MoE model: effective k stays 0 -> lanes inactive, behavior identical to before kv_overrides existed
+    // - no/explicitly-cleared override: load-time hparams value (fallback 8 per plan)
+    // - out-of-range request: clamped to [1, cap] with SRV_WRN, never rejected
+    void resolve_moe_k(server_task & task) {
+        switch (task.type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_DECISION:
+                break;
+            default:
+                return; // non-slot tasks (metrics, slot ops, cancel, ...) never join a lane
+        }
+        const int32_t n_expert = moe_n_expert;
+        int32_t k = 0;
+        if (n_expert > 0) {
+            const int32_t cap = params_base.moe_k_cap > 0
+                ? std::max(1, std::min(params_base.moe_k_cap, n_expert))
+                : n_expert;
+            auto it = task.params.kv_overrides.find("expert_used_count");
+            if (it != task.params.kv_overrides.end()) {
+                k = it->second;
+                if (k < 1) {
+                    SRV_WRN("kv_overrides.expert_used_count = %d below minimum, clamped to 1\n", k);
+                    k = 1;
+                } else if (k > cap) {
+                    SRV_WRN("kv_overrides.expert_used_count = %d above cap %d, clamped\n", k, cap);
+                    k = cap;
+                }
+            } else {
+                k = moe_default_k > 0 ? moe_default_k : 8;
+            }
+            k = std::max(1, std::min(k, n_expert));
+        }
+        task.moe_k_effective = k;
+        for (auto & child : task.child_tasks) {
+            child.moe_k_effective = k;
+        }
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -4279,6 +4345,17 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // apply the admitted MoE lane width for this target-model decode; the draft context is a
+        // separate llama_context and keeps its load-time expert count untouched. Every running
+        // slot shares one k by construction (the admission gate forbids mixed lanes), so a single
+        // per-ubatch set covers the whole batch.
+        if (moe_n_expert > 0) {
+            const int32_t lane_k = queue_tasks.moe_active_k_snapshot();
+            if (lane_k > 0) {
+                llama_kv_override_set(ctx_tgt, "expert_used_count", lane_k);
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5301,7 +5378,8 @@ void server_routes::init_routes() {
         bool ctx_server; // do NOT delete this line
         GGML_UNUSED(ctx_server);
 
-        res->ok({{"status", "ok"}});
+        // additive MoE lane observability (queue state only - safe during sleeping)
+        res->ok({{"status", "ok"}, {"moe", queue_tasks.moe_stats_json()}});
         return res;
     };
 

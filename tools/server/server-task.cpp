@@ -223,6 +223,7 @@ json task_params::to_json(bool only_metrics) const {
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
             {"lora",                      lora},
+            {"kv_overrides",              kv_overrides},
         };
     }
 
@@ -283,7 +284,8 @@ json task_params::to_json(bool only_metrics) const {
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
         {"lora",                      lora},
-    };
+        {"kv_overrides",              kv_overrides},
+        };
 }
 
 //

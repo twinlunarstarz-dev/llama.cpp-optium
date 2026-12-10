@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <vector>
 
@@ -288,6 +289,10 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // per-request MoE routing width override consumed at graph build time; see llama_kv_override_set()
+    void set_moe_k_override(int32_t k) { moe_k_override.store(k, std::memory_order_relaxed); }
+    int32_t get_moe_k_override() const { return moe_k_override.load(std::memory_order_relaxed); }
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -455,6 +460,9 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // per-request MoE routing width override consumed at graph build time; 0 = model default
+    std::atomic<int32_t> moe_k_override{0};
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

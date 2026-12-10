@@ -835,6 +835,9 @@ struct llm_graph_params {
     llama_hparams hparams;
     llama_cparams cparams;
 
+    // per-request MoE routing width override; > 0 overrides hparams.n_expert_used() at graph build, 0 = model default
+    int32_t moe_k_override = 0;
+
     llama_ubatch ubatch; // note: intentionally make a copy
 
     llm_graph_type gtype;

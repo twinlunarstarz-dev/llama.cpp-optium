@@ -1642,7 +1642,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     n_embd_head_v    (hparams.n_embd_head_v()),
     n_embd_v_gqa     (hparams.n_embd_v_gqa()),
     n_expert         (hparams.n_expert),
-    n_expert_used    (cparams.warmup ? hparams.n_expert : hparams.n_expert_used()),
+    // warmup always exercises the full expert width; otherwise an explicit per-request
+    // override wins over the load-time value (server sets it from the admitted MoE lane)
+    n_expert_used    (cparams.warmup ? hparams.n_expert
+                     : params.moe_k_override > 0 ? params.moe_k_override
+                     : (int64_t) hparams.n_expert_used()),
     freq_base        (cparams.rope_freq_base),
     freq_scale       (cparams.rope_freq_scale),
     ext_factor       (cparams.yarn_ext_factor),

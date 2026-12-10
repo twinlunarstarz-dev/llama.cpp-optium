@@ -3052,6 +3052,7 @@ llm_graph_params llama_context::graph_params(
         /*.arch        =*/ model.arch,
         /*.hparams     =*/ model.hparams,
         /*.cparams     =*/ cparams,
+        /*.moe_k_override =*/ get_moe_k_override(),
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
         /*.sched       =*/ sched.get(),
@@ -5284,6 +5285,29 @@ int32_t llama_n_threads(llama_context * ctx) {
 
 int32_t llama_n_threads_batch(llama_context * ctx) {
     return ctx->n_threads_batch();
+}
+
+// generic KV/model override envelope, first supported key: "expert_used_count".
+// value 0 clears the override; applied at the next graph build, never mid-decode.
+int32_t llama_kv_override_set(llama_context * ctx, const char * key, int32_t value) {
+    if (ctx == nullptr || key == nullptr) {
+        return LLAMA_KV_OVERRIDE_ERROR_INVALID_VALUE;
+    }
+    if (strcmp(key, "expert_used_count") != 0) {
+        return LLAMA_KV_OVERRIDE_ERROR_UNKNOWN_KEY;
+    }
+    if (value < 0) {
+        return LLAMA_KV_OVERRIDE_ERROR_INVALID_VALUE;
+    }
+    ctx->set_moe_k_override(value);
+    return 0;
+}
+
+int32_t llama_kv_override_get(const llama_context * ctx, const char * key) {
+    if (ctx == nullptr || key == nullptr || strcmp(key, "expert_used_count") != 0) {
+        return -1;
+    }
+    return ctx->get_moe_k_override();
 }
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {

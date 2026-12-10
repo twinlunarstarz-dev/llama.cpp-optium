@@ -114,6 +114,7 @@ static std::shared_ptr<common_json> map_json(const T & vals) {
 #define COMMON_JSON_MAP(...) template <> common_json_value::common_json_value(const std::map<std::string, __VA_ARGS__> & vals) : type(VAL_JSON), val_json(map_json(vals)) {}
 
 COMMON_JSON_MAP(bool)
+COMMON_JSON_MAP(int)
 COMMON_JSON_MAP(std::string)
 
 #undef COMMON_JSON_MAP

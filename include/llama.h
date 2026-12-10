@@ -637,6 +637,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
+    // MoE routing width introspection (0 when the model has no routed experts)
+    LLAMA_API int32_t llama_model_n_expert           (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_expert_used      (const struct llama_model * model);
+
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
@@ -1155,6 +1159,19 @@ LLAMA_API float llama_memory_get_sequence_fragmentation(
 
     // Get the number of threads used for prompt and batch processing (multiple token).
     LLAMA_API int32_t llama_n_threads_batch(struct llama_context * ctx);
+
+    // return codes for llama_kv_override_set()
+    enum llama_kv_override_error {
+        LLAMA_KV_OVERRIDE_OK                 = 0,
+        LLAMA_KV_OVERRIDE_ERROR_UNKNOWN_KEY  = 1,
+        LLAMA_KV_OVERRIDE_ERROR_INVALID_VALUE = 2,
+    };
+
+    // generic per-context KV/model override envelope; first key: "expert_used_count"
+    // (MoE experts routed per token). value 0 clears the override. The override is
+    // consumed at the next graph build and never mutates a decode already in flight.
+    LLAMA_API int32_t llama_kv_override_set(struct llama_context * ctx, const char * key, int32_t value);
+    LLAMA_API int32_t llama_kv_override_get(const struct llama_context * ctx, const char * key);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

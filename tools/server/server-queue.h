@@ -5,6 +5,8 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -30,6 +32,18 @@ private:
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
+    // --- MoE k-lane admission (per-request expert_used_count) ---
+    // Invariant: process_new_tasks() runs on exactly one thread at a time (main loop, or the
+    // yield worker while the main thread is inside a callback), and every lane mutation happens
+    // under mutex_tasks, so gate checks and lane updates stay serialized without extra locks.
+    int32_t moe_active_k      = 0;                 // k of the admitted lane; 0 = idle
+    int64_t moe_lane_since_ms = 0;                 // ms since the current lane started
+    bool    moe_lanes_seen    = false;             // any MoE-participant task seen yet
+    std::map<int32_t, int> moe_running_by_k;       // running participant count per k
+    uint64_t moe_n_switches   = 0;
+    uint64_t moe_n_defers_k   = 0;
+    int64_t  moe_age_switch_ms = -1;               // <0: resolve env/default lazily
+
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
@@ -43,6 +57,10 @@ private:
 
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
+
+    // optional resolver invoked on the dispatch thread right before the MoE admission gate
+    // (set before start_loop); fills task.moe_k_effective from the request envelope
+    std::function<void(server_task &)> callback_pre_dispatch;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
@@ -68,6 +86,14 @@ public:
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     void wait_until_no_sleep();
+
+    // MoE lane bookkeeping; k <= 0 marks a non-participant task (no-op).
+    // Call moe_note_release() before pop_deferred_task() so promotion sees the drained lane.
+    void moe_note_launch(int32_t k);
+    void moe_note_release(int32_t k);
+    int32_t moe_active_k_snapshot();
+    void set_moe_age_switch_ms(int64_t v);
+    json moe_stats_json();
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -122,6 +148,11 @@ public:
         callback_new_task = std::move(callback);
     }
 
+    // Register the pre-dispatch resolver (runs on the dispatch thread, before admission gating)
+    void on_pre_dispatch(std::function<void(server_task &)> callback) {
+        callback_pre_dispatch = std::move(callback);
+    }
+
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
@@ -138,6 +169,11 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // callers must hold mutex_tasks
+    bool moe_task_promotable_locked(const server_task & task) const;
+    bool moe_hold_for_aging_locked() const;
+    int64_t moe_age_threshold() const;
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process

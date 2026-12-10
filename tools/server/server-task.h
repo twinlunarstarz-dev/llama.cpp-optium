@@ -72,6 +72,10 @@ struct task_params {
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
+    // generic request envelope, e.g. {"kv_overrides": {"expert_used_count": N}};
+    // first supported key: expert_used_count. Unknown keys are dropped at parse time.
+    std::map<std::string, int32_t> kv_overrides;
+
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 
@@ -157,6 +161,12 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
+
+    // MoE routing width resolved + clamped at admission (requested kv_overrides value or
+    // model default); 0 = no MoE lane constraint. Snapshotted once, never mutated mid-run.
+    int32_t moe_k_effective = 0;
+    // ms timestamp of first queue entry; feeds FIFO+aging deferred selection
+    int64_t t_enqueued_ms = 0;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context

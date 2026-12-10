@@ -236,6 +236,26 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             ctx.params.lora = parse_lora_request(lora);
         }));
 
+    // generic override envelope; future KV knobs slot in additively under the same object
+    add((new field_json("kv_overrides"))
+        ->set_desc("Per-request model overrides. Supported key: \"expert_used_count\" (MoE experts routed per token; clamped to [1, server/model cap], out-of-range values are clamped with a warning). Unknown keys are ignored")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto & ov = data.at("kv_overrides");
+            if (!ov.is_object()) {
+                throw std::runtime_error("Error: 'kv_overrides' must be an object");
+            }
+            for (const auto & entry : ov.items()) {
+                if (entry.key() == "expert_used_count") {
+                    if (!entry.value().is_number_integer()) {
+                        throw std::runtime_error("Error: 'kv_overrides.expert_used_count' must be an integer");
+                    }
+                    ctx.params.kv_overrides["expert_used_count"] = entry.value().get<int32_t>();
+                } else {
+                    SRV_WRN("kv_overrides: ignoring unknown key '%s'\n", entry.key().c_str());
+                }
+            }
+        }));
+
     // sequence breakers for DRY
     // Currently, this is not compatible with TextGen WebUI, Koboldcpp and SillyTavern format
     // Ref: https://github.com/oobabooga/text-generation-webui/blob/d1af7a41ade7bd3c3a463bfa640725edb818ebaf/extensions/openai/typing.py#L39

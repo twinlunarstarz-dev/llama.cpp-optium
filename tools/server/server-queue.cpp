@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -34,6 +35,9 @@ int server_queue::post(server_task && task, bool front) {
     }
     const int  task_id     = task.id;
     const bool reset_timer = task_resets_idle_timer(task.type);
+    if (task.t_enqueued_ms == 0) {
+        task.t_enqueued_ms = ggml_time_ms();
+    }
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
     if (front) {
         queue_tasks.push_front(std::move(task));
@@ -59,6 +63,9 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             cleanup_pending_task(task.id_target);
         }
         reset_timer |= task_resets_idle_timer(task.type);
+        if (task.t_enqueued_ms == 0) {
+            task.t_enqueued_ms = ggml_time_ms();
+        }
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
         if (front) {
             queue_tasks.push_front(std::move(task));
@@ -90,26 +97,179 @@ int server_queue::get_new_id() {
 void server_queue::pop_deferred_task(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
-                break;
+        if (!moe_lanes_seen) {
+            // legacy behavior until any MoE-participant task has been seen
+            bool found = false;
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->id_slot == id_slot) {
+                    QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+                    queue_tasks.emplace_front(std::move(*it));
+                    queue_tasks_deferred.erase(it);
+                    found = true;
+                    break;
+                }
             }
-        }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
+            if (!found) {
+                QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+                queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+                queue_tasks_deferred.pop_front();
+            }
+        } else if (!moe_hold_for_aging_locked()) {
+            // 1. task pinned to the released slot, if it passes the k-lane gate
+            bool found = false;
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->id_slot == id_slot && moe_task_promotable_locked(*it)) {
+                    QUE_INF("pop deferred task (use slot %d), id_task = %d, moe_k = %d\n", id_slot, it->id, it->moe_k_effective);
+                    queue_tasks.emplace_front(std::move(*it));
+                    queue_tasks_deferred.erase(it);
+                    found = true;
+                    break;
+                }
+            }
+            // 2. otherwise the oldest-enqueued promotable task (FIFO; waiting feeds aging)
+            if (!found) {
+                auto best = queue_tasks_deferred.end();
+                for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                    if (!moe_task_promotable_locked(*it)) {
+                        continue;
+                    }
+                    if (best == queue_tasks_deferred.end() || it->t_enqueued_ms < best->t_enqueued_ms) {
+                        best = it;
+                    }
+                }
+                if (best != queue_tasks_deferred.end()) {
+                    const int64_t waited_ms = ggml_time_ms() - best->t_enqueued_ms;
+                    QUE_INF("pop deferred task, id_task = %d, moe_k = %d, waited = %lld ms\n", best->id, best->moe_k_effective, (long long) waited_ms);
+                    queue_tasks.emplace_front(std::move(*best));
+                    queue_tasks_deferred.erase(best);
+                }
+            }
         }
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
+}
+
+void server_queue::moe_note_launch(int32_t k) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (k <= 0) {
+        return;
+    }
+    moe_lanes_seen = true;
+    const int64_t now = ggml_time_ms();
+    if (moe_running_by_k.empty()) {
+        const int32_t old_k = moe_active_k;
+        int64_t max_waited_ms = 0;
+        for (const auto & t : queue_tasks_deferred) {
+            max_waited_ms = std::max(max_waited_ms, now - t.t_enqueued_ms);
+        }
+        moe_active_k      = k;
+        moe_lane_since_ms = now;
+        moe_n_switches++;
+        QUE_INF("moe lane switch %d -> %d (deferred max wait = %lld ms)\n", old_k, k, (long long) max_waited_ms);
+    } else if (moe_active_k != k && moe_running_by_k.count(k) == 0) {
+        // defensive: the admission gate should prevent this; log loudly if it ever happens
+        QUE_WRN("moe lane anomaly: launching k = %d while lane k = %d is busy\n", k, moe_active_k);
+    }
+    moe_running_by_k[k]++;
+}
+
+void server_queue::moe_note_release(int32_t k) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (k <= 0) {
+        return;
+    }
+    auto it = moe_running_by_k.find(k);
+    if (it == moe_running_by_k.end()) {
+        return;
+    }
+    if (--(it->second) <= 0) {
+        moe_running_by_k.erase(it);
+    }
+    if (moe_running_by_k.empty()) {
+        const int32_t drained_k = moe_active_k;
+        moe_active_k = 0;
+        QUE_INF("moe lane drained, k = %d, held = %lld ms\n", drained_k, (long long) (ggml_time_ms() - moe_lane_since_ms));
+    }
+}
+
+int32_t server_queue::moe_active_k_snapshot() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    return moe_active_k;
+}
+
+void server_queue::set_moe_age_switch_ms(int64_t v) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    moe_age_switch_ms = v;
+}
+
+int64_t server_queue::moe_age_threshold() const {
+    if (moe_age_switch_ms >= 0) {
+        return moe_age_switch_ms;
+    }
+    static const int64_t from_env = [] {
+        const char * s = getenv("LLAMA_MOE_AGE_SWITCH_MS");
+        const int64_t v = s ? atoll(s) : 60000;
+        return v > 0 ? v : 60000;
+    }();
+    return from_env;
+}
+
+bool server_queue::moe_task_promotable_locked(const server_task & task) const {
+    const int32_t k = task.moe_k_effective;
+    if (k <= 0) {
+        return true; // non-participant tasks neither block nor are blocked
+    }
+    if (moe_running_by_k.empty()) {
+        return true; // idle: any participant may start a new lane
+    }
+    return moe_running_by_k.count(k) != 0;
+}
+
+bool server_queue::moe_hold_for_aging_locked() const {
+    if (moe_running_by_k.empty()) {
+        return false;
+    }
+    const int64_t now = ggml_time_ms();
+    const int64_t thr = moe_age_threshold();
+    for (const auto & t : queue_tasks_deferred) {
+        if (t.moe_k_effective > 0 && moe_running_by_k.count(t.moe_k_effective) == 0 && now - t.t_enqueued_ms >= thr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+json server_queue::moe_stats_json() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    json running = json::object();
+    for (const auto & kv : moe_running_by_k) {
+        running[std::to_string(kv.first)] = kv.second;
+    }
+    json depth = json::object();
+    int64_t max_waited_ms = 0;
+    const int64_t now = ggml_time_ms();
+    auto count_depth = [&](const server_task & t) {
+        const auto key = std::to_string(t.moe_k_effective);
+        depth[key] = depth.value(key, 0) + 1;
+    };
+    for (const auto & t : queue_tasks) {
+        count_depth(t);
+    }
+    for (const auto & t : queue_tasks_deferred) {
+        count_depth(t);
+        max_waited_ms = std::max(max_waited_ms, now - t.t_enqueued_ms);
+    }
+    return {
+        {"enabled",         moe_lanes_seen},
+        {"active_k",        moe_active_k},
+        {"running_by_k",    running},
+        {"queue_depth_by_k", depth},
+        {"n_switches",      moe_n_switches},
+        {"n_defers_k",      moe_n_defers_k},
+        {"max_waited_ms",   max_waited_ms},
+        {"age_switch_ms",   moe_age_threshold()},
+    };
 }
 
 void server_queue::wait_until_no_sleep() {
@@ -147,6 +307,26 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         }
         server_task task = std::move(queue_tasks.front());
         queue_tasks.pop_front();
+
+        // resolve the MoE routing width before the admission gate reads it;
+        // non-inference task types never carry a k envelope and skip resolution
+        if (callback_pre_dispatch && task.type != SERVER_TASK_TYPE_METRICS &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET && task.type != SERVER_TASK_TYPE_CANCEL) {
+            callback_pre_dispatch(task);
+        }
+
+        // MoE k-lane admission: participants whose k does not match the active lane wait
+        // their turn instead of sharing the context with a different routing width.
+        if (task.moe_k_effective > 0) {
+            moe_lanes_seen = true;
+            if (!moe_task_promotable_locked(task)) {
+                moe_n_defers_k++;
+                QUE_DBG("moe k-lane busy (active = %d), defer task %d (k = %d)\n", moe_active_k, task.id, task.moe_k_effective);
+                queue_tasks_deferred.push_back(std::move(task));
+                continue;
+            }
+        }
+
         lock.unlock();
 
         QUE_DBG("processing task, id = %d\n", task.id);

@@ -3792,6 +3792,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SSE_PING_INTERVAL"));
     add_opt(common_arg(
+        {"--moe-k-cap"}, "N",
+        string_format("server: cap for per-request MoE expert_used_count overrides (0 = model n_expert, default: %d)", params.moe_k_cap),
+        [](common_params & params, int value) {
+            params.moe_k_cap = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MOE_K_CAP"));
+    add_opt(common_arg(
         {"--threads-http"}, "N",
         string_format("number of threads used to process HTTP requests (default: %d)", params.n_threads_http),
         [](common_params & params, int value) {

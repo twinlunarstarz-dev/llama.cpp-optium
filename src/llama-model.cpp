@@ -3706,6 +3706,16 @@ int32_t llama_model_n_embd_inp(const llama_model * model) {
     return model->hparams.n_embd_inp();
 }
 
+// load-time default experts-per-token; layer 0 value, models with per-layer
+// varying k should be treated as uniform for lane purposes (qwen4exp is uniform)
+// (llama_model_n_expert itself already exists further down this file)
+int32_t llama_model_n_expert_used(const llama_model * model) {
+    if (model->hparams.n_expert == 0) {
+        return 0;
+    }
+    return (int32_t) model->hparams.n_expert_used(0);
+}
+
 int32_t llama_model_n_embd_out(const llama_model * model) {
     return model->hparams.n_embd_out();
 }
