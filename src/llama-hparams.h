@@ -239,7 +239,6 @@ struct llama_hparams {
     uint32_t ssm_d_conv  = 0;
     uint32_t ssm_d_inner = 0;
     uint32_t ssm_d_state = 0;
-    uint32_t ssm_n_householder = 1;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
 
