@@ -201,9 +201,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 160; // exercise per-head tensor split granularity with head size 80
     } else if (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_AFMOE) {
         n_head = 4;
-    } else if (arch == LLM_ARCH_AION) {
-        n_head  = 6;
-        n_layer = 4;
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
@@ -232,7 +229,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_QWEN3) {
         n_head_kv = 1; // MQA coverage
     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
-            arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_AION) {
+<<<<<<< HEAD
+            arch == LLM_ARCH_BIENENELFE1) {
+=======
+            arch == LLM_ARCH_KOLIBRI1) {
+>>>>>>> parent of 22ce785a1 (U2: add Aion Instruct model (upstream 77aef257b, PR #34205))
         n_head_kv = 2; // GQA coverage
     }
     if (arch == LLM_ARCH_BEAM) {
@@ -240,7 +241,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_kv = 2;
         n_layer   = 4;
     }
-    const uint32_t n_embd_head = arch == LLM_ARCH_AION ? 64 : n_embd / n_head;
+    const uint32_t n_embd_head = n_embd / n_head;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
@@ -294,11 +295,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
-    if (arch == LLM_ARCH_AION) {
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
-        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
-    } else if (arch == LLM_ARCH_DEEPSEEK4) {
+    if (arch == LLM_ARCH_DEEPSEEK4) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
@@ -348,14 +345,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
-    if (arch == LLM_ARCH_AION) {
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 1});
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                  32000.0f);
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
-        ms.add_kv(LLM_KV_ROPE_SCALING_TYPE,               "yarn");
-        ms.add_kv(LLM_KV_ROPE_SCALING_FACTOR,             16.0f);
-        ms.add_kv(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,       uint32_t(16));
-    } else if (arch == LLM_ARCH_MAION_CODER) {
+    if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
     } else if (arch == LLM_ARCH_BEAM) {
         std::vector<uint32_t> pattern;
