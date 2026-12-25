@@ -19,6 +19,7 @@ __all__ = [
 TEXT_MODEL_MAP: dict[str, str] = {
     "DoryForCausalLM": "dory",
     "AfmoeForCausalLM": "afmoe",
+    "AionInstructForCausalLM": "aion",
     "LagunaForCausalLM": "laguna",
     "ApertusForCausalLM": "llama",
     "ArceeForCausalLM": "llama",
