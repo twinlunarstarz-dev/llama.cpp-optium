@@ -3298,8 +3298,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * kq_b,
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
-            float     kq_scale,
-            int       il) const {
+        float         kq_scale,
+        int           il,
+        ggml_tensor * mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot) {
@@ -3343,6 +3344,9 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
+    if (mask != nullptr) {
+        kq_mask = mask; // sparse-attn indexer overrides the causal mask for this layer
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);

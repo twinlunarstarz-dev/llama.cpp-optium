@@ -228,10 +228,27 @@ uint32_t llama_hparams::n_embd_r() const {
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
     }
 
+    if (ssm_householder_count != 0) {
+        // upstream NemoChonk conv sizing (hunk of PR #35028 / 80ca635e1): channels widen by
+        // m extra key/value blocks beyond the classic single-block layout
+        const uint64_t ssk = ssm_d_state;
+        const uint64_t ssu = ssm_dt_rank;
+        const uint64_t sg  = ssm_n_group;
+        const uint32_t k   = ssm_d_conv > 0 ? ssm_d_conv - 1 : 0;
+        return k * sg * (ssk + ssm_householder_count*(ssk + ssu));
+    }
+
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
-    const uint32_t n_conv = (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (ssm_d_inner + 2*ssm_n_group*ssm_d_state);
+    // Householder-GDP models (Dory2 family) widen the conv channels to (m+1)*key + m*value
+    // per group; with the default ssm_n_householder == 1 this reduces exactly to the
+    // classic Mamba/GDN layout, so existing architectures are unaffected.
+    const uint64_t inner  = ssm_d_inner;
+    const uint64_t group  = ssm_n_group;
+    const uint64_t state  = ssm_d_state;
+    const uint64_t m      = ssm_n_householder;
+    const uint32_t n_conv = (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (m*inner + (m + 1)*group*state);
 
     // PLE conv history needs its own row: Meta splits cache_r_l by head, so a history packed behind the first is unaddressable
     // it lives in cache_ple_r_l instead, mirrored like the rest of the PLE module
@@ -256,6 +273,21 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // tensor shape for linear attention: [head_dim, head_dim, n_head]
         return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
+    }
+
+    if (ssm_householder_count != 0) {
+        // upstream NemoChonk sizing (hunk of PR #35028 / 80ca635e1, adapted to fork field names)
+        const uint32_t ssk = ssm_d_state;
+        const uint32_t ssu = ssm_dt_rank;
+        return int64_t(ssm_n_group)*uint64_t(ssk + ssu*ssk);
+    }
+
+    if (ssm_n_householder > 1) {
+        // Dory2-style householder GDP (U11): the shared delta-net kernels run on square
+        // states, so dory2.cpp value-dim-pads its state to [S_k, S_k, H_v]; size the
+        // per-seq recurrent buffer accordingly. Gated on ssm_n_householder > 1, which no
+        // other architecture sets, so every existing model keeps its prior sizing.
+        return uint64_t(ssm_d_state) * ssm_d_state * ssm_dt_rank;
     }
 
     // corresponds to Mamba's ssm_states size

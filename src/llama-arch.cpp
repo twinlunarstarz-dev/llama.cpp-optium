@@ -150,7 +150,9 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_EAGLE3,           "eagle3"           },
     { LLM_ARCH_EAGLE4,           "eagle4"           },
     { LLM_ARCH_DFLASH,           "dflash"           },
+    { LLM_ARCH_NEMOCHONK,         "nemochonk"         },
     { LLM_ARCH_MISTRAL4,         "mistral4"         },
+    { LLM_ARCH_DORY2,            "dory2"            },
     { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
     { LLM_ARCH_MIMO2,            "mimo2"            },
     { LLM_ARCH_STEP35,           "step35"           },
@@ -232,6 +234,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERT_WEIGHTS_NORM,               "%s.expert_weights_norm"               },
     { LLM_KV_EXPERT_LATENT_LENGTH,              "%s.expert_latent_length"              },
     { LLM_KV_EXPERT_GATING_FUNC,                "%s.expert_gating_func"                },
+    { LLM_KV_ROUTER_BIAS_SPACE,               "%s.router_bias_space"                     },
     { LLM_KV_EXPERT_GROUP_SCALE,                "%s.expert_group_scale"                },
     { LLM_KV_EXPERTS_PER_GROUP,                 "%s.experts_per_group"                 },
     { LLM_KV_MOE_EVERY_N_LAYERS,                "%s.moe_every_n_layers"                },
@@ -267,6 +270,11 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_RECURRENT_LAYER_COUNT,             "%s.recurrent_layer_count"             },
     { LLM_KV_OUTPUT_LAYER_COUNT,                "%s.output_layer_count"                },
     { LLM_KV_RECURRENT_KV_CACHE_MODE,            "%s.recurrent_kv_cache_mode"            },
+    { LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE,                 "%s.loop_conditioning.hidden_size" },
+    { LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,                   "%s.loop_conditioning.max_loops" },
+    { LLM_KV_LOOP_ADAPTER_RANK,                             "%s.loop_adapter_rank" },
+    { LLM_KV_LOOP_INPUT_MIXING,                             "%s.loop_input_mixing" },
+    { LLM_KV_SSM_HOUSEHOLDER_COUNT,                         "%s.ssm.householder_count" },
     { LLM_KV_LAYER_PATTERN,                     "%s.layer_pattern"                     },
     { LLM_KV_ROPE_PROFILE,                      "%s.rope.profile"                      },
     { LLM_KV_ROPE_FREQ_BASE_2,                   "%s.rope.freq_base_2"                   },
@@ -373,6 +381,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SPLIT_TENSORS_COUNT, "split.tensors.count" },
 
     { LLM_KV_SSM_CONV_KERNEL,    "%s.ssm.conv_kernel"    },
+    { LLM_KV_SSM_DECAY_MIN,        "%s.ssm.decay_min"        },
     { LLM_KV_SSM_INNER_SIZE,     "%s.ssm.inner_size"     },
     { LLM_KV_SSM_STATE_SIZE,     "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK, "%s.ssm.time_step_rank" },
@@ -514,6 +523,29 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_UP_SCALE,                           "blk.%d.ffn_up_scale" },
     { LLM_TENSOR_OUTPUT_SCALE,                          "output_scale" },
     { LLM_TENSOR_TOKEN_EMBD,                             "token_embd" },
+    { LLM_TENSOR_HC_HEAD_READ,                    "blk.%d.hc_head_read" },
+    { LLM_TENSOR_HC_ATTN_MIX,                     "blk.%d.hc_attn_mix" },
+    { LLM_TENSOR_HC_ATTN_READ,                    "blk.%d.hc_attn_read" },
+    { LLM_TENSOR_HC_ATTN_WRITE,                   "blk.%d.hc_attn_write" },
+    { LLM_TENSOR_HC_MOE_READ,                     "blk.%d.hc_moe_read" },
+    { LLM_TENSOR_HC_FFN_READ,                     "blk.%d.hc_ffn_read" },
+    { LLM_TENSOR_HC_FFN_WRITE,                    "blk.%d.hc_ffn_write" },
+    { LLM_TENSOR_HC_FFN_MIX,                      "blk.%d.hc_ffn_mix" },
+    { LLM_TENSOR_LOOP_COND_UP,                      "loop_cond_up" },
+    { LLM_TENSOR_LOOP_COND_DOWN,                    "loop_cond_down" },
+    { LLM_TENSOR_LOOP_ENTRY_NORM,                   "loop_entry_norm" },
+    { LLM_TENSOR_LOOP_ENTRY_GAMMA,                  "loop_entry_gamma" },
+    { LLM_TENSOR_LOOP_ENTRY_BETA,                   "loop_entry_beta" },
+    { LLM_TENSOR_LOOP_EXIT_GATE,                    "loop_exit_gate" },
+    { LLM_TENSOR_LOOP_INPUT_MIX,                    "loop_input_mix" },
+    { LLM_TENSOR_STATE_UPDATE,                      "state_update" },
+    { LLM_TENSOR_STATE_ALPHA,                       "state_alpha" },
+    { LLM_TENSOR_LOOP_GAMMA,                        "blk.%d.loop_gamma" },
+    { LLM_TENSOR_LOOP_BETA,                         "blk.%d.loop_beta" },
+    { LLM_TENSOR_LOOP_GATE,                         "blk.%d.loop_gate" },
+    { LLM_TENSOR_LOOP_ADAPTER_GATE,                 "blk.%d.loop_adapter_gate" },
+    { LLM_TENSOR_LOOP_ADAPTER_UP,                   "blk.%d.loop_adapter_up" },
+    { LLM_TENSOR_LOOP_ADAPTER_DOWN,                 "blk.%d.loop_adapter_down" },
     { LLM_TENSOR_OUTPUT_NORM,                            "output_norm" },
     { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
     { LLM_TENSOR_OUTPUT,                                 "output" },
@@ -894,6 +926,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
 // example: https://github.com/ggml-org/llama.cpp/pull/17548
 //
 static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+    {LLM_TENSOR_HC_HEAD_READ,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SOFT_MAX}},
+    {LLM_TENSOR_HC_MOE_READ,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SOFT_MAX}},
     {LLM_TENSOR_RESIDUAL_ALPHA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}},
     {LLM_TENSOR_ATTN_QK_SCALE,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}},
     {LLM_TENSOR_ATTN_GATE_SCALE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_CPY}},
@@ -1370,6 +1404,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MINIMAX_01:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
