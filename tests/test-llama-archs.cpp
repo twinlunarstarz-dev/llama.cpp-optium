@@ -229,11 +229,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_QWEN3) {
         n_head_kv = 1; // MQA coverage
     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
-<<<<<<< HEAD
             arch == LLM_ARCH_BIENENELFE1) {
-=======
-            arch == LLM_ARCH_KOLIBRI1) {
->>>>>>> parent of 22ce785a1 (U2: add Aion Instruct model (upstream 77aef257b, PR #34205))
         n_head_kv = 2; // GQA coverage
     }
     if (arch == LLM_ARCH_BEAM) {
