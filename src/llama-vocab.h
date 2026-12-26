@@ -70,6 +70,8 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_UFAKZEKA          = 59,
     LLAMA_VOCAB_PRE_TYPE_MMBERT            = 60,
     LLAMA_VOCAB_PRE_TYPE_K2_HORIZON        = 61,
+    // values 62-65 not yet ported; keep upstream numbering for future merges
+    LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 66,
 };
 
 struct LLM_KV;
