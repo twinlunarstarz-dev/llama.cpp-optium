@@ -1568,6 +1568,12 @@ static bool vram_probe_keep(const std::string & arg, bool & takes_value) {
         { "-ncffn",          true  }, { "--n-cpu-ffn",      true  },
         { "--moe-ram-mib",   true  }, { "--moe-placement",  true  },
         { "--moe-cache-mib", true  }, { "--moe-cache-cpu-share", true },
+        // Placement-relevant knobs the probe must see exactly as the child does:
+        // --lazy-mode decides which tensors stream from the mmap page cache and
+        // is part of the host-stream clamp contract below; --load-mode changes
+        // residency accounting even though the fit path forces LOAD_MODE_NONE.
+        { "-lzm",            true  }, { "--lazy-mode",      true  },
+        { "-lm",             true  }, { "--load-mode",      true  },
         { "-ot",             true  }, { "--override-tensor",true  },
         { "--rope-scaling",  true  }, { "--rope-scale",     true  },
         { "--rope-freq-base",true  }, { "--rope-freq-scale",true  },
@@ -1617,6 +1623,8 @@ static const vram_opt_key VRAM_OPTS[] = {
     { "LLAMA_ARG_MOE_RAM_MIB",  "moe-ram-mib" },
     { "LLAMA_ARG_MOE_CACHE_MIB","moe-cache-mib" },
     { "LLAMA_ARG_MOE_CACHE_CPU_SHARE", "moe-cache-cpu-share" },
+    { "LLAMA_ARG_LAZY_MODE",     "lazy-mode"     },
+    { "LLAMA_ARG_LOAD_MODE",     "load-mode"     },
     { "LLAMA_ARG_MMPROJ",       "mmproj" },
     { nullptr,                  "mmproj-device" },
     { nullptr,                  "model-draft" },
@@ -1706,6 +1714,64 @@ std::string server_models::vram_signature(const server_model_meta & meta) {
         add_file(vram_strip_lora_scale(item));
     }
     return sig;
+}
+
+// --- lazy-mode host-stream clamp ------------------------------------------------
+// Global --lazy-mode only honours tensors an architecture marks TENSOR_READ_LAZY
+// (qwen4exp/gemma4 PLE today); MoE expert weights stay eagerly resident on the
+// device unless a RAM-tier budget (--moe-ram-mib) tiers them out into the mmap
+// page cache behind the GPU hot cache. A preset that asks for lazy-mode and
+// whose eager estimate cannot fit the device at all would otherwise balloon host
+// memory under unified memory (or be refused when admission is not bypassed),
+// because nothing in its argument set moves the experts off the GPU. In that
+// case the planner appends a conservative RAM-tier budget so the load is
+// re-planned and re-measured for streamed placement; the runtime re-clamps the
+// budget against live MemAvailable at load time.
+static constexpr size_t LAZY_STREAM_CAP_MIB   = 8192;  // proven tier width on this host; larger pins more anon RAM for no measured gain
+static constexpr size_t LAZY_STREAM_FLOOR_MIB = 1024;  // below this the host is too tight to stream safely
+
+static size_t vram_meminfo_field_mib(const char * key) {
+    std::ifstream in("/proc/meminfo");
+    std::string   line;
+    const std::string want = std::string(key) + ":";
+    while (std::getline(in, line)) {
+        if (line.compare(0, want.size(), want) != 0) {
+            continue;
+        }
+        size_t pos = want.size();
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '	')) {
+            pos++;
+        }
+        char * end = nullptr;
+        const unsigned long long kb = std::strtoull(line.c_str() + pos, &end, 10);
+        if (end == line.c_str() + pos) {
+            return 0;
+        }
+        return (size_t) (kb / 1024);
+    }
+    return 0;
+}
+
+// mirrors moe_effective_ram_mib()'s 70%-share-minus-6-GiB-reserve formula so the
+// planner never requests more than the loader would honour at load time
+static size_t vram_host_stream_budget_mib() {
+    const size_t avail = vram_meminfo_field_mib("MemAvailable");
+    const size_t total = vram_meminfo_field_mib("MemTotal");
+    if (avail == 0 || total == 0) {
+        return 0;
+    }
+    const size_t reserve = (size_t) 6 * 1024;
+    const size_t share   = avail > reserve ? (avail * 70 / 100 - reserve) : 0;
+    const size_t cap     = total > reserve ? (total * 70 / 100 - reserve) : 0;
+    return std::min(share, cap);
+}
+
+static bool vram_lazy_stream_requested(const common_preset & preset) {
+    std::string val;
+    if (!vram_preset_opt(preset, "LLAMA_ARG_LAZY_MODE", "lazy-mode", val)) {
+        return false;
+    }
+    return val == "on" || val == "auto";
 }
 
 server_models::vram_entry server_models::vram_estimate(server_model_meta & meta, const std::string & signature) {
@@ -1824,6 +1890,59 @@ server_models::vram_entry server_models::vram_estimate(server_model_meta & meta,
                     v -= probed_ctx[k];
                 }
                 per_dev[(size_t) devs[k]] += v;
+            }
+        }
+
+        // lazy-mode host-stream clamp: when a preset that asked for --lazy-mode
+        // measures an eager footprint that cannot fit any requested device, no
+        // knob in its argument set would move MoE experts off the GPU (global
+        // lazy mode only honours arch-marked tensors such as PLE; tiering needs
+        // an explicit --moe-ram-mib budget). Append a conservative budget so
+        // both this measurement and the child it describes use streamed expert
+        // placement instead of ballooning host memory under unified memory.
+        bool over_capacity = false;
+        for (size_t k = 0; k < devs.size(); k++) {
+            const size_t id = (size_t) devs[k];
+            if (id < n_dev && per_dev.size() > id && per_dev[id] > drv.dev(id).total) {
+                over_capacity = true;
+                break;
+            }
+        }
+        std::string ram_val;
+        if (over_capacity && !per_dev.empty() && vram_lazy_stream_requested(meta.preset)
+                && !vram_preset_opt(meta.preset, "LLAMA_ARG_MOE_RAM_MIB", "moe-ram-mib", ram_val)) {
+            const size_t budget = std::min(vram_host_stream_budget_mib(), LAZY_STREAM_CAP_MIB);
+            if (budget >= LAZY_STREAM_FLOOR_MIB) {
+                entry.lazy_ram_mib = budget;
+                args.push_back("--moe-ram-mib");
+                args.push_back(std::to_string(budget));
+                std::string err2;
+                std::vector<size_t> probed_ctx2;
+                const auto probed2 = server_vram_probe(probe_exe, args, err2, cap_compute, &probed_ctx2);
+                if (!probed2.empty()) {
+                    per_dev.assign((size_t) devs.back() + 1, 0);
+                    for (size_t k = 0; k < probed2.size() && k < devs.size(); k++) {
+                        size_t v = probed2[k];
+                        if (!kv_on_device && k < probed_ctx2.size() && probed_ctx2[k] < v) {
+                            v -= probed_ctx2[k];
+                        }
+                        per_dev[(size_t) devs[k]] += v;
+                    }
+                    SRV_INF("vram: name=%s lazy-mode preset exceeds device capacity; re-planned with "
+                            "--moe-ram-mib %zu MiB (host-tier expert streaming)\n",
+                            meta.name.c_str(), budget);
+                } else {
+                    // keep the flag even when the re-measurement failed: streamed
+                    // placement is the bounded-host-memory direction; the first-pass
+                    // estimate stays cached rather than pretending the load fits
+                    SRV_WRN("vram: name=%s lazy-stream re-probe failed (%s); keeping --moe-ram-mib %zu "
+                            "with the first-pass estimate\n",
+                            meta.name.c_str(), err2.c_str(), budget);
+                }
+            } else {
+                SRV_WRN("vram: name=%s lazy-mode preset exceeds device capacity but the host-stream "
+                        "budget (%zu MiB) is below the %zu MiB floor; not clamping\n",
+                        meta.name.c_str(), budget, LAZY_STREAM_FLOOR_MIB);
             }
         }
     }
@@ -1954,7 +2073,13 @@ void server_models::vram_cache_load() {
         entry.measured  = true;
         entry.signature = line.substr(0, tab);
 
-        const std::string rest = line.substr(tab + 1);
+        std::string rest = line.substr(tab + 1);
+        const auto clamp_tab = rest.find('\t');
+        std::string lazy_str;
+        if (clamp_tab != std::string::npos) {
+            lazy_str   = rest.substr(clamp_tab + 1);
+            rest       = rest.substr(0, clamp_tab);
+        }
         size_t pos = 0;
         bool ok = true;
         while (pos < rest.size()) {
@@ -1971,6 +2096,13 @@ void server_models::vram_cache_load() {
                 break;
             }
             pos = comma + 1;
+        }
+        if (!lazy_str.empty()) {
+            char * end = nullptr;
+            const unsigned long long mib = std::strtoull(lazy_str.c_str(), &end, 10);
+            if (end != lazy_str.c_str()) {
+                entry.lazy_ram_mib = (size_t) mib;
+            }
         }
         if (ok && !entry.per_dev.empty()) {
             vram_cache[entry.signature] = std::move(entry);
@@ -2001,6 +2133,11 @@ void server_models::vram_cache_save() {
         out << sig << '\t';
         for (size_t i = 0; i < entry.per_dev.size(); i++) {
             out << (i > 0 ? "," : "") << entry.per_dev[i] / VRAM_MIB;
+        }
+        // optional third field: planner's lazy-stream clamp (MiB) so the contract
+        // survives restarts; absent = no clamp (older files parse unchanged)
+        if (entry.lazy_ram_mib > 0) {
+            out << '\t' << entry.lazy_ram_mib;
         }
         out << '\n';
     }
@@ -2259,6 +2396,14 @@ void server_models::vram_on_ready(const std::string & name) {
         entry.signature = sig;
         {
             std::lock_guard<std::mutex> guard(vram_cache_mutex);
+            // carry the planner's clamp contract forward: the measured entry
+            // replaces the probe estimate, and losing lazy_ram_mib here would
+            // let the next load drop --moe-ram-mib and revert to eager expert
+            // residency on a machine that cannot hold it
+            auto pit = vram_cache.find(sig);
+            if (pit != vram_cache.end()) {
+                entry.lazy_ram_mib = pit->second.lazy_ram_mib;
+            }
             vram_cache[sig] = entry;
         }
         std::string human;
@@ -2418,6 +2563,42 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back("LLAMA_SERVER_ROUTER_PORT=" + std::to_string(base_params.port));
+
+        // Mirror the planner's lazy-stream clamp onto the child: the footprint
+        // that admitted this load was measured with --moe-ram-mib appended, so
+        // the child must receive the same flag or it would place experts eagerly
+        // again. LLAMA_MOE_ARENA is part of the clamp contract: without it the
+        // loader zeroes the RAM-tier budget and silently falls back to full
+        // residency (the NemoChonk ballooning failure mode).
+        {
+            std::lock_guard<std::mutex> guard(vram_cache_mutex);
+            const auto cit = vram_cache.find(vram_signature(inst.meta));
+            if (cit != vram_cache.end() && cit->second.lazy_ram_mib > 0) {
+                bool has_flag = false;
+                for (const auto & a : child_args) {
+                    if (a == "--moe-ram-mib") {
+                        has_flag = true;
+                        break;
+                    }
+                }
+                if (!has_flag) {
+                    child_args.push_back("--moe-ram-mib");
+                    child_args.push_back(std::to_string(cit->second.lazy_ram_mib));
+                    bool has_env = false;
+                    for (const auto & e : child_env) {
+                        if (e.rfind("LLAMA_MOE_ARENA=", 0) == 0) {
+                            has_env = true;
+                            break;
+                        }
+                    }
+                    if (!has_env) {
+                        child_env.push_back("LLAMA_MOE_ARENA=1");
+                    }
+                    SRV_INF("vram: name=%s spawned with lazy-stream clamp --moe-ram-mib %zu\n",
+                            inst.meta.name.c_str(), cit->second.lazy_ram_mib);
+                }
+            }
+        }
 
         if (opts.mode == SERVER_CHILD_MODE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;

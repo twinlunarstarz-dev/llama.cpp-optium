@@ -276,6 +276,10 @@ private:
     struct vram_entry {
         std::vector<size_t> per_dev;
         bool        measured  = false;
+        // --moe-ram-mib appended by the planner's lazy-mode host-stream clamp
+        // (0 = none). Persisted so later loads re-plan identically instead of
+        // reverting to eager expert residency after a restart or cache reload.
+        size_t      lazy_ram_mib = 0;
         std::string signature;
     };
 
