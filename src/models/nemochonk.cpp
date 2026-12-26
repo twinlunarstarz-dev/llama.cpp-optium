@@ -187,7 +187,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
 std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const llm_graph_params & params) const {
     // fork idiom: nested graph ctor takes (model, params) like llama_model_dory2/dory
-    auto ret = std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(*this, params);
 }
 
 llama_model_nemochonk::graph::graph(
