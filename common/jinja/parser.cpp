@@ -457,7 +457,13 @@ private:
     }
 
     statement_ptr parse_unary_expression() {
-        if (is(token::unary_operator)) {
+        if (is(token::unary_operator) || is(token::additive_binary_operator)) {
+            // A +/- at operand-start position is a sign, not a binary operator.
+            // The lexer pre-classifies '-' as additive whenever the preceding
+            // token is an identifier/literal/closing bracket -- which also
+            // covers control keywords that precede a fresh operand (e.g. the
+            // else-branch of a ternary: `x if y else -1`). At this point in the
+            // grammar no left operand can exist, so consume it as unary.
             size_t start_pos = current;
             auto op = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
