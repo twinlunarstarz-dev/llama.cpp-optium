@@ -229,13 +229,15 @@ uint32_t llama_hparams::n_embd_r() const {
     }
 
     if (ssm_householder_count != 0) {
-        // upstream NemoChonk conv sizing (hunk of PR #35028 / 80ca635e1): channels widen by
-        // m extra key/value blocks beyond the classic single-block layout
-        const uint64_t ssk = ssm_d_state;
-        const uint64_t ssu = ssm_dt_rank;
-        const uint64_t sg  = ssm_n_group;
-        const uint32_t k   = ssm_d_conv > 0 ? ssm_d_conv - 1 : 0;
-        return k * sg * (ssk + ssm_householder_count*(ssk + ssu));
+        // Upstream NemoChonk sizing (PR #35028 / 80ca635e1, restored verbatim): K-1 history
+        // rows of q + r*(q + I) channels, q = group*state. build_gdp feeds build_conv_state
+        // conv_channels = g*(s + r*(s + v)) rows (v = I/g, pinned to 64 by nemochonk
+        // validation), so n_embd_r must equal (K-1)*conv_channels or the reshape contract at
+        // delta-net-base.cpp build_conv_state trips (ggml_reshape_3d nelements assert). The
+        // earlier fork transcription k*g*(s + r*(s + dt_rank)) violated that contract.
+        const uint32_t k = ssm_d_conv > 0 ? ssm_d_conv - 1 : 0;
+        const uint64_t q = ssm_n_group * ssm_d_state;
+        return k * (q + ssm_householder_count * (q + ssm_d_inner));
     }
 
     // TODO: maybe support other convolution strides than 1
@@ -276,10 +278,11 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count != 0) {
-        // upstream NemoChonk sizing (hunk of PR #35028 / 80ca635e1, adapted to fork field names)
-        const uint32_t ssk = ssm_d_state;
-        const uint32_t ssu = ssm_dt_rank;
-        return int64_t(ssm_n_group)*uint64_t(ssk + ssu*ssk);
+        // Upstream NemoChonk sizing (PR #35028 / 80ca635e1, restored verbatim): square
+        // delta-net state per group, d*d*g. build_gdp reshapes the rs state buffer to
+        // [d,d,h,s], whose head-block product is d*d*h; the earlier fork form g*(s + dt_rank*s)
+        // broke that contract.
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     if (ssm_n_householder > 1) {
