@@ -2564,6 +2564,27 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back("LLAMA_SERVER_ROUTER_PORT=" + std::to_string(base_params.port));
 
+        // An explicit --moe-ram-mib in the preset requests the host RAM arena;
+        // the loader only enables it when LLAMA_MOE_ARENA is set.
+        {
+            bool has_moe_ram = false;
+            bool has_arena_env = false;
+            for (size_t i = 0; i < child_args.size(); ++i) {
+                if (child_args[i] == "--moe-ram-mib" && i + 1 < child_args.size() && child_args[i + 1] != "0") {
+                    has_moe_ram = true;
+                }
+            }
+            for (const auto & e : child_env) {
+                if (e.rfind("LLAMA_MOE_ARENA=", 0) == 0) {
+                    has_arena_env = true;
+                    break;
+                }
+            }
+            if (has_moe_ram && !has_arena_env) {
+                child_env.push_back("LLAMA_MOE_ARENA=1");
+            }
+        }
+
         // Mirror the planner's lazy-stream clamp onto the child: the footprint
         // that admitted this load was measured with --moe-ram-mib appended, so
         // the child must receive the same flag or it would place experts eagerly
