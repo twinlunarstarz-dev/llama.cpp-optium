@@ -3273,8 +3273,8 @@ struct llama_model_dory2 : public llama_model_base {
     ggml_tensor * state_alpha = nullptr;
 
     uint32_t graph_nodes_per_tensor() const { return 64; }
-    uint32_t n_layer_physical() const { return pattern.size(); }
-    int layer_to_physical(int il) const { return physical.at(il); }
+    uint32_t n_layer_physical() const override { return pattern.size(); }
+    int layer_physical(int il) const override { return physical.at(il); }
 
     void load_arch_hparams(llama_model_loader & ml);
     void load_arch_tensors(llama_model_loader & ml);

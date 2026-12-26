@@ -2854,7 +2854,7 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res;
-    if (model.arch == LLM_ARCH_DORY) {
+    if (model.arch == LLM_ARCH_DORY || model.arch == LLM_ARCH_DORY2) {
         // Shared weights do not reflect the expanded recurrent graph size.
         res = std::max<uint32_t>(1024u, 128u * model.hparams.n_layer());
     } else if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_GLM5_NEXT) {
